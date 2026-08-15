@@ -156,7 +156,7 @@ class DiagnosisFusionModel(nn.Module):
         device = next(self.image_encoder.parameters()).device
         inputs = {k: v.to(device) for k, v in inputs.items()}
         with torch.no_grad():
-            return self.image_encoder.get_image_features(**inputs)
+            return self.image_encoder.get_image_features(**inputs).pooler_output
 
     def encode_symptoms(self, symptom_texts):
         inputs = self.symptom_tokenizer(
@@ -166,7 +166,8 @@ class DiagnosisFusionModel(nn.Module):
         inputs = {k: v.to(device) for k, v in inputs.items()}
         with torch.no_grad():
             outputs = self.symptom_encoder(**inputs)
-            return outputs.last_hidden_state.mean(dim=1)
+            from training_fusion import masked_mean_pool
+            return masked_mean_pool(outputs.last_hidden_state, inputs["attention_mask"])
 
     def forward(self, images, symptom_texts):
         image_vecs = self.encode_images(images)

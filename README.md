@@ -58,10 +58,10 @@ Output is a CSV with columns: image, symptoms, caption, diagnosis, confidence.
 
 ```powershell
 # 1. Download IU-Xray + NIH Chest X-ray datasets (~10 GB)
-python training.py --mode prepare-data
+python training_fusion.py --mode prepare-data
 
 # 2. Train the fusion model (Symptom Check)
-python training.py --mode train --epochs 10 --batch_size 8
+python training_fusion.py --mode train --epochs 10 --batch_size 16
 
 # 3. (Optional) Expand dataset with 160 rare diagnosis entries
 python expand_dataset.py
@@ -69,6 +69,27 @@ python expand_dataset.py
 # 4. (Optional) Fine-tune BLIP for better Vision captions
 python xray_training.py --mode train --epochs 3 --batch_size 4 --max_samples 500
 ```
+
+`training_fusion.py` is the current trainer (multi-label, 62 canonical findings).
+`training.py` is the older single-label trainer, kept for its data-prep helpers.
+
+### Why training is fast now
+
+CLIP and Bio_ClinicalBERT are **frozen** — only the small classifier head is
+trained. Their outputs therefore never change between epochs, so they are run
+**once** and the resulting vectors are cached (`.cache/features/`, keyed by a
+fingerprint of the dataset and encoder). Each epoch is then a handful of matrix
+multiplies over cached tensors instead of ~10,000 CLIP + BERT forward passes.
+
+On a 12-core CPU laptop that turns a ~10-epoch run from roughly a day into one
+encode pass (~1–2 h, cached to disk) plus seconds per epoch. Re-training with
+different epochs, learning rate, or head width **reuses the cache** and finishes
+in seconds.
+
+Symptom-text augmentation is preserved exactly: rows with no recorded symptoms
+still draw a random template every epoch. The template vocabulary is closed and
+small (~59 strings), so all of it is encoded once into a lookup table and the
+sampling happens against that.
 
 ## Deployment Options
 

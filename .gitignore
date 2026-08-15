@@ -6,3 +6,5 @@ blip*/
 data*/
 checkpoints*/
 __pycache__/
+.cache/
+*.log

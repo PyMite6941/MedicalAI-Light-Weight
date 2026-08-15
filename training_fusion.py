@@ -1,8 +1,10 @@
 import argparse
 import csv
+import gc
 import json
 import os
 import random
+import time
 from collections import Counter
 
 import torch
@@ -10,6 +12,12 @@ import torch.nn as nn
 from PIL import Image
 from torch.utils.data import Dataset, DataLoader, random_split
 
+from feature_cache import (
+    CachedFusionDataset,
+    build_image_features,
+    build_text_features,
+    collate_cached,
+)
 from optimize import get_device, set_cpu_threads
 
 DATA_DIR = "./data"
@@ -48,6 +56,8 @@ CANONICAL_LABELS = [
 
 LABEL_TO_IDX = {lbl: i for i, lbl in enumerate(CANONICAL_LABELS)}
 NUM_CLASSES = len(CANONICAL_LABELS)
+
+TEMPLATE_DAYS = [3, 5, 7, 10, 14]
 
 SYMPTOM_TEMPLATES = [
     "What abnormality is present in this chest X-ray?",
@@ -329,7 +339,7 @@ class FusionDataset(Dataset):
         symptoms = row.get("symptoms", "").strip()
         if not symptoms:
             tmpl = random.choice(SYMPTOM_TEMPLATES)
-            symptoms = tmpl.format(days=random.choice([3, 5, 7, 10, 14]))
+            symptoms = tmpl.format(days=random.choice(TEMPLATE_DAYS))
 
         if self.mode == "multilabel":
             label_str = row.get("labels", "").strip()
@@ -347,6 +357,52 @@ class FusionDataset(Dataset):
         return image, symptoms, label
 
 
+def all_symptom_variants():
+    """Every string the template sampler in FusionDataset can produce.
+
+    The vocabulary is closed and small, so all of it can be encoded once up
+    front while per-epoch random sampling still happens normally.
+    """
+    variants = []
+    for tmpl in SYMPTOM_TEMPLATES:
+        if "{days}" in tmpl:
+            variants.extend(tmpl.format(days=d) for d in TEMPLATE_DAYS)
+        else:
+            variants.append(tmpl)
+    return variants
+
+
+def materialize_rows(dataset):
+    """Flatten a FusionDataset into (image_paths, row_texts, labels).
+
+    Labels and image paths are fixed per row, so they are computed once here
+    instead of on every epoch. row_texts holds either the row's recorded
+    symptom string or the list of templates it may sample from.
+    """
+    template_variants = all_symptom_variants()
+    image_paths, row_texts, labels = [], [], []
+
+    for row in dataset.rows:
+        image_paths.append(row["image_path"])
+
+        symptoms = row.get("symptoms", "").strip()
+        row_texts.append(symptoms if symptoms else template_variants)
+
+        if dataset.mode == "multilabel":
+            names = parse_labels(row.get("labels", "").strip())
+            if not names:
+                d = row.get("diagnosis", "").strip()
+                if d:
+                    names = [d]
+            labels.append(labels_to_multihot(names))
+        else:
+            diagnosis = row.get("diagnosis", "").strip().lower()
+            idx = dataset.label_list.index(diagnosis) if diagnosis in dataset.label_list else 0
+            labels.append(torch.tensor(idx, dtype=torch.long))
+
+    return image_paths, row_texts, labels
+
+
 def collate_multilabel(batch):
     images = [item[0] for item in batch]
     symptoms = [item[1] for item in batch]
@@ -359,6 +415,21 @@ def collate_singlelabel(batch):
     symptoms = [item[1] for item in batch]
     labels = torch.tensor([item[2] for item in batch], dtype=torch.long)
     return images, symptoms, labels
+
+
+def masked_mean_pool(last_hidden_state, attention_mask):
+    """Average token vectors over real tokens only.
+
+    A plain .mean(dim=1) also averages in the padding positions, which makes a
+    sentence's embedding depend on how much padding it happened to get — so the
+    same text encodes differently depending on the longest item in its batch,
+    and differently again at inference where padding goes to a fixed width.
+    Masking removes that coupling and makes encoding reproducible.
+    """
+    mask = attention_mask.unsqueeze(-1).to(last_hidden_state.dtype)
+    summed = (last_hidden_state * mask).sum(dim=1)
+    counts = mask.sum(dim=1).clamp(min=1e-9)
+    return summed / counts
 
 
 class DiagnosisFusionModel(nn.Module):
@@ -398,7 +469,7 @@ class DiagnosisFusionModel(nn.Module):
         device = next(self.image_encoder.parameters()).device
         inputs = {k: v.to(device) for k, v in inputs.items()}
         with torch.no_grad():
-            return self.image_encoder.get_image_features(**inputs)
+            return self.image_encoder.get_image_features(**inputs).pooler_output
 
     def encode_symptoms(self, symptom_texts):
         inputs = self.symptom_tokenizer(
@@ -408,7 +479,7 @@ class DiagnosisFusionModel(nn.Module):
         inputs = {k: v.to(device) for k, v in inputs.items()}
         with torch.no_grad():
             outputs = self.symptom_encoder(**inputs)
-            return outputs.last_hidden_state.mean(dim=1)
+            return masked_mean_pool(outputs.last_hidden_state, inputs["attention_mask"])
 
     def forward(self, images, symptom_texts):
         image_vecs = self.encode_images(images)
@@ -438,18 +509,11 @@ def train(epochs, batch_size, lr, val_split, use_amp, grad_accum, mode, wider_he
         return
 
     dataset = FusionDataset(CSV_PATH, label_list, mode=mode)
-    val_size = max(int(val_split * len(dataset)), 1)
-    train_size = len(dataset) - val_size
-    train_subset, val_subset = random_split(dataset, [train_size, val_size])
-
-    collate = collate_multilabel if mode == "multilabel" else collate_singlelabel
-    train_loader = DataLoader(train_subset, batch_size=batch_size, shuffle=True, collate_fn=collate, num_workers=2, pin_memory=True)
-    val_loader = DataLoader(val_subset, batch_size=batch_size, shuffle=False, collate_fn=collate, num_workers=2, pin_memory=True)
-
     num_classes = len(label_list) if mode == "singlelabel" else NUM_CLASSES
+
     _console.print(f"[bold cyan]Training Setup[/bold cyan]")
     _console.print(f"  Mode: {mode}  Classes: {num_classes}")
-    _console.print(f"  Train/Val: {len(train_subset)}/{len(val_subset)}")
+    _console.print(f"  Rows: {len(dataset)}")
     _console.print(f"  Batch: {batch_size}  Grad accum: {grad_accum}")
     _console.print(f"  Device: {accel.upper()}  AMP: {'ON' if use_amp else 'OFF'}  Head: {'wide' if wider_head else 'std'}")
 
@@ -457,7 +521,50 @@ def train(epochs, batch_size, lr, val_split, use_amp, grad_accum, mode, wider_he
     if has_gpu:
         model = model.to(device)
 
-    optimizer = torch.optim.AdamW(model.classifier.parameters(), lr=lr, weight_decay=1e-4)
+    # The encoders are frozen, so their outputs are identical on every epoch.
+    # Encode once, then train the head on the cached vectors. Encoders stay in
+    # eval() mode throughout — they are feature extractors, and leaving their
+    # dropout active would inject noise into features that are supposed to be
+    # fixed (and would differ from how they run at inference).
+    model.eval()
+    image_paths, row_texts, label_tensors = materialize_rows(dataset)
+
+    def _report(done, total, cached):
+        if cached:
+            _console.print(f"  [green]Image features: reused cache ({total} rows)[/green]")
+        elif done == total or done % (batch_size * 20) == 0:
+            _console.print(f"  Encoding images: {done}/{total}", end="\r")
+
+    _console.print("[cyan]Precomputing encoder features (one pass)...[/cyan]")
+    t_feat = time.time()
+    image_features = build_image_features(
+        model, image_paths, batch_size=max(batch_size, 32), progress=_report,
+    )
+
+    text_vocab = []
+    for entry in row_texts:
+        text_vocab.extend([entry] if isinstance(entry, str) else entry)
+    text_table = build_text_features(model, text_vocab)
+    _console.print(
+        f"  [green]Features ready in {time.time() - t_feat:.1f}s "
+        f"({len(image_features)} images, {len(text_table)} distinct symptom strings)[/green]"
+    )
+
+    # Encoders are no longer needed — free them before training the head.
+    classifier = model.classifier
+    del model
+    gc.collect()
+
+    cached_dataset = CachedFusionDataset(image_features, text_table, label_tensors, row_texts)
+    val_size = max(int(val_split * len(cached_dataset)), 1)
+    train_size = len(cached_dataset) - val_size
+    train_subset, val_subset = random_split(cached_dataset, [train_size, val_size])
+
+    train_loader = DataLoader(train_subset, batch_size=batch_size, shuffle=True, collate_fn=collate_cached)
+    val_loader = DataLoader(val_subset, batch_size=batch_size, shuffle=False, collate_fn=collate_cached)
+    _console.print(f"  Train/Val: {len(train_subset)}/{len(val_subset)}")
+
+    optimizer = torch.optim.AdamW(classifier.parameters(), lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
     if mode == "multilabel":
@@ -465,10 +572,13 @@ def train(epochs, batch_size, lr, val_split, use_amp, grad_accum, mode, wider_he
     else:
         loss_fn = nn.CrossEntropyLoss()
 
+    best_val = float("inf")
+    best_state = None
+
     for epoch in range(epochs):
         _console.print(f"\n[bold yellow]Epoch {epoch + 1}/{epochs}[/bold yellow]")
 
-        model.train()
+        classifier.train()
         train_loss = 0.0
         optimizer.zero_grad()
         train_progress = Progress(
@@ -479,11 +589,12 @@ def train(epochs, batch_size, lr, val_split, use_amp, grad_accum, mode, wider_he
         )
         with train_progress:
             task = train_progress.add_task("", total=len(train_loader), loss=0.0)
-            for i, (images, symptoms, labels) in enumerate(train_loader):
+            for i, (features, labels) in enumerate(train_loader):
                 if has_gpu:
-                    labels = labels.to(device)
+                    features = features.to(device, non_blocking=True)
+                    labels = labels.to(device, non_blocking=True)
                 with torch.amp.autocast("cuda", enabled=use_amp):
-                    logits = model(images, symptoms)
+                    logits = classifier(features)
                     loss = loss_fn(logits, labels)
                 loss = loss / grad_accum
                 if use_amp:
@@ -502,32 +613,45 @@ def train(epochs, batch_size, lr, val_split, use_amp, grad_accum, mode, wider_he
 
         avg_train_loss = train_loss / len(train_loader)
 
-        model.eval()
+        classifier.eval()
         val_loss = 0.0
         with torch.no_grad():
-            for images, symptoms, labels in val_loader:
+            for features, labels in val_loader:
                 if has_gpu:
-                    labels = labels.to(device)
-                logits = model(images, symptoms)
-                loss = loss_fn(logits, labels)
-                val_loss += loss.item()
+                    features = features.to(device, non_blocking=True)
+                    labels = labels.to(device, non_blocking=True)
+                logits = classifier(features)
+                val_loss += loss_fn(logits, labels).item()
         avg_val_loss = val_loss / len(val_loader)
         scheduler.step()
+
+        # Keep the best-validating epoch, not merely the last one.
+        if avg_val_loss < best_val:
+            best_val = avg_val_loss
+            best_state = {k: v.detach().cpu().clone() for k, v in classifier.state_dict().items()}
+            marker = "  <- best"
+        else:
+            marker = ""
 
         table = Table(show_header=False, box=None)
         table.add_column("Metric", style="cyan")
         table.add_column("Value", style="green")
         table.add_row("Train loss", f"{avg_train_loss:.4f}")
-        table.add_row("Val loss", f"{avg_val_loss:.4f}")
+        table.add_row("Val loss", f"{avg_val_loss:.4f}{marker}")
         table.add_row("LR", f"{scheduler.get_last_lr()[0]:.6f}")
         _console.print(table)
 
+    if best_state is not None:
+        classifier.load_state_dict(best_state)
+        _console.print(f"[cyan]Restored best checkpoint (val loss {best_val:.4f})[/cyan]")
+
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
     torch.save({
-        "model_state": model.classifier.state_dict(),
+        "model_state": classifier.state_dict(),
         "label_list": label_list if mode == "singlelabel" else CANONICAL_LABELS,
         "num_classes": num_classes,
         "mode": mode,
+        "wider_head": wider_head,
     }, CHECKPOINT_PATH)
     with open(LABELS_PATH, "w") as f:
         json.dump(CANONICAL_LABELS if mode == "multilabel" else label_list, f)
@@ -542,9 +666,10 @@ def test(batch_size, mode):
     label_list = checkpoint.get("label_list", CANONICAL_LABELS)
     mode = checkpoint.get("mode", mode)
     num_classes = len(label_list) if mode == "singlelabel" else NUM_CLASSES
+    wider_head = checkpoint.get("wider_head", False)
     collate = collate_multilabel if mode == "multilabel" else collate_singlelabel
 
-    model = DiagnosisFusionModel(num_classes)
+    model = DiagnosisFusionModel(num_classes, wider_head=wider_head)
     model.classifier.load_state_dict(checkpoint["model_state"])
     model.eval()
     dataset = FusionDataset(CSV_PATH, label_list, mode=mode)
@@ -554,23 +679,34 @@ def test(batch_size, mode):
 
     if mode == "multilabel":
         total = 0
-        correct = 0
-        inconclusive = 0
+        top1_hits = 0
+        exact_matches = 0
+        tp = fp = fn = 0
         with torch.no_grad():
             for images, symptoms, labels in loader:
                 logits = model(images, symptoms)
                 probs = torch.sigmoid(logits)
                 for i in range(len(labels)):
                     total += 1
-                    pred = (probs[i] >= 0.5).float()
-                    confidence = probs[i].max().item()
-                    if confidence < CONFIDENCE_THRESHOLD:
-                        inconclusive += 1
-                    elif torch.all(pred == labels[i].float()):
-                        correct += 1
+                    pred = (probs[i] >= 0.5).int()
+                    gold = labels[i].int()
+                    top1 = int(probs[i].argmax().item())
+                    if gold[top1] == 1:
+                        top1_hits += 1
+                    if torch.equal(pred, gold):
+                        exact_matches += 1
+                    tp += int((pred * gold).sum().item())
+                    fp += int((pred * (1 - gold)).sum().item())
+                    fn += int(((1 - pred) * gold).sum().item())
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
         print(f"Tested on {total} held-out examples (multi-label)")
-        print(f"Exact match (above threshold): {correct} ({100 * correct / total:.1f}%)")
-        print(f"Inconclusive: {inconclusive} ({100 * inconclusive / total:.1f}%)")
+        print(f"Top-1 label hit:      {top1_hits} ({100 * top1_hits / total:.1f}%)")
+        print(f"Exact multi-label match (0.5 threshold): {exact_matches} ({100 * exact_matches / total:.1f}%)")
+        print(f"Per-label precision:  {100 * precision:.1f}%")
+        print(f"Per-label recall:     {100 * recall:.1f}%")
+        print(f"Per-label F1:         {100 * f1:.1f}%")
     else:
         correct = 0
         inconclusive = 0
