@@ -60,10 +60,46 @@ def prepare_data(max_samples=None):
 
     print("Downloading FracAtlas from Hugging Face (yh0701/FracAtlas_dataset)...")
     try:
-        ds = load_dataset("yh0701/FracAtlas_dataset", split="train", trust_remote_code=True)
+        ds = load_dataset("yh0701/FracAtlas_dataset", split="train")
     except Exception as e:
-        print(f"  Could not load FracAtlas: {e}")
-        print("  This dataset requires 'trust_remote_code=True' support in your 'datasets' version.")
+        print(f"  Could not load FracAtlas via datasets: {e}")
+        print("  Falling back to direct archive download from figshare...")
+        import urllib.request
+        import zipfile
+
+        zip_path = os.path.join(DATA_DIR, "fracatlas.zip")
+        urllib.request.urlretrieve(
+            "https://ndownloader.figshare.com/files/65518038", zip_path
+        )
+        with zipfile.ZipFile(zip_path) as zf:
+            zf.extractall(DATA_DIR)
+        os.remove(zip_path)
+
+        base = os.path.join(DATA_DIR, "FracAtlas")
+        csv_src = os.path.join(base, "dataset.csv")
+        written = 0
+        with open(csv_src, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                img_id = row["image_id"]
+                folder = "Fractured" if row["fractured"] == "1" else "Non_fractured"
+                src_path = os.path.join(base, "images", folder, img_id)
+                if not os.path.exists(src_path):
+                    continue
+                body_part = next(
+                    (part for part in ("hand", "leg", "hip", "shoulder", "mixed")
+                     if row.get(part) == "1"),
+                    "unknown",
+                )
+                dst_path = os.path.join(IMAGES_DIR, img_id)
+                if not os.path.exists(dst_path):
+                    import shutil
+                    shutil.copy2(src_path, dst_path)
+                with open(CSV_PATH, "a", newline="", encoding="utf-8") as fw:
+                    csv.writer(fw).writerow(
+                        [dst_path, row["fractured"], row["hardware"], body_part]
+                    )
+                written += 1
+        print(f"Done. {written} rows written to {CSV_PATH}")
         return
 
     written = 0
@@ -147,7 +183,7 @@ class BoneFractureModel(nn.Module):
         device = next(self.image_encoder.parameters()).device
         inputs = {k: v.to(device) for k, v in inputs.items()}
         with torch.no_grad():
-            return self.image_encoder.get_image_features(**inputs)
+            return self.image_encoder.get_image_features(**inputs).pooler_output
 
     def forward(self, images):
         features = self.encode_images(images)
@@ -175,23 +211,55 @@ def train(epochs, batch_size, lr, val_split):
         console.print("[red]Not enough data to train (need at least 10 rows).[/red]")
         return
 
-    val_size = max(int(val_split * len(dataset)), 1)
-    train_subset, val_subset = random_split(dataset, [len(dataset) - val_size, val_size])
-    train_loader = DataLoader(train_subset, batch_size=batch_size, shuffle=True, collate_fn=collate_fn)
-    val_loader = DataLoader(val_subset, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
+    # The CLIP image encoder is frozen, so its output is identical every epoch.
+    # Encode once and train the head on the cached vectors instead of re-running
+    # ~4,000 forward passes per epoch.
+    model = BoneFractureModel() if accel == "cpu" else BoneFractureModel().to(device)
+    model.eval()
+    image_paths = [row["image_path"] for row in dataset.rows]
+    labels = torch.stack([
+        torch.tensor(
+            [float(row.get("fractured", 0)), float(row.get("hardware", 0))],
+            dtype=torch.float32,
+        )
+        for row in dataset.rows
+    ])
+
+    from feature_cache import build_image_features
+
+    def _report(done, total, cached):
+        if cached:
+            console.print(f"  [green]Image features: reused cache ({total} rows)[/green]")
+        elif done == total or done % (batch_size * 20) == 0:
+            console.print(f"  Encoding images: {done}/{total}", end="\r")
+
+    console.print("[cyan]Precomputing CLIP features (one pass)...[/cyan]")
+    features = build_image_features(
+        model, image_paths, batch_size=max(batch_size, 16),
+        encoder_id="clip-vit-base-patch32-bone", progress=_report,
+    )
+    classifier = model.classifier
+    del model
+    import gc
+    gc.collect()
+
+    cached = torch.utils.data.TensorDataset(features, labels)
+    val_size = max(int(val_split * len(cached)), 1)
+    train_subset, val_subset = torch.utils.data.random_split(cached, [len(cached) - val_size, val_size])
+    train_loader = DataLoader(train_subset, batch_size=batch_size, shuffle=True)
+    val_loader = DataLoader(val_subset, batch_size=batch_size, shuffle=False)
 
     console.print("[bold cyan]Bone Fracture Training Setup[/bold cyan]")
     console.print(f"  Labels: {BONE_LABELS}")
     console.print(f"  Train/Val: {len(train_subset)}/{len(val_subset)}")
     console.print(f"  Device: {accel.upper()}")
 
-    model = BoneFractureModel().to(device) if accel != "cpu" else BoneFractureModel()
-    optimizer = torch.optim.AdamW(model.classifier.parameters(), lr=lr, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(classifier.parameters(), lr=lr, weight_decay=1e-4)
     loss_fn = nn.BCEWithLogitsLoss()
 
     for epoch in range(epochs):
         console.print(f"\n[bold yellow]Epoch {epoch + 1}/{epochs}[/bold yellow]")
-        model.train()
+        classifier.train()
         train_loss = 0.0
         progress = Progress(
             TextColumn("[cyan]  Train[/cyan]"), BarColumn(),
@@ -200,12 +268,13 @@ def train(epochs, batch_size, lr, val_split):
         )
         with progress:
             task = progress.add_task("", total=len(train_loader))
-            for images, labels in train_loader:
+            for feats, lab in train_loader:
                 if accel != "cpu":
-                    labels = labels.to(device)
+                    feats = feats.to(device)
+                    lab = lab.to(device)
                 optimizer.zero_grad()
-                logits = model(images)
-                loss = loss_fn(logits, labels)
+                logits = classifier(feats)
+                loss = loss_fn(logits, lab)
                 loss.backward()
                 optimizer.step()
                 train_loss += loss.item()
@@ -213,14 +282,15 @@ def train(epochs, batch_size, lr, val_split):
 
         avg_train_loss = train_loss / len(train_loader)
 
-        model.eval()
+        classifier.eval()
         val_loss = 0.0
         with torch.no_grad():
-            for images, labels in val_loader:
+            for feats, lab in val_loader:
                 if accel != "cpu":
-                    labels = labels.to(device)
-                logits = model(images)
-                val_loss += loss_fn(logits, labels).item()
+                    feats = feats.to(device)
+                    lab = lab.to(device)
+                logits = classifier(feats)
+                val_loss += loss_fn(logits, lab).item()
         avg_val_loss = val_loss / len(val_loader)
 
         table = Table(show_header=False, box=None)
@@ -229,7 +299,7 @@ def train(epochs, batch_size, lr, val_split):
         console.print(table)
 
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
-    torch.save({"model_state": model.classifier.state_dict(), "labels": BONE_LABELS}, CHECKPOINT_PATH)
+    torch.save({"model_state": classifier.state_dict(), "labels": BONE_LABELS}, CHECKPOINT_PATH)
     console.print(f"[green]Saved checkpoint to {CHECKPOINT_PATH}[/green]")
 
 

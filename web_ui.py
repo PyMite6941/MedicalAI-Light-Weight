@@ -188,7 +188,7 @@ def main():
     print()
     print("Launching web UI... open the URL below in your browser.")
 
-    with gr.Blocks(title="MedicalAI - Light Weight", theme=gr.themes.Soft()) as demo:
+    with gr.Blocks(title="MedicalAI - Light Weight") as demo:
         gr.Markdown(
             """
             # MedicalAI - Light Weight
@@ -291,7 +291,7 @@ def main():
             3. **Export to ONNX** — `python quantization.py --mode export-full`
             """)
 
-    demo.launch(server_name="127.0.0.1", server_port=7860, share=False)
+    demo.launch(server_name="127.0.0.1", server_port=7860, share=False, theme=gr.themes.Soft())
 
 
 if __name__ == "__main__":

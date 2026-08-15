@@ -57,7 +57,7 @@ class DiagnosisFusionModel(nn.Module):
     def encode_images(self, images):
         inputs = self.image_processor(images=images, return_tensors="pt")
         with torch.no_grad():
-            return self.image_encoder.get_image_features(**inputs)
+            return self.image_encoder.get_image_features(**inputs).pooler_output
 
     def encode_symptoms(self, symptom_texts):
         inputs = self.symptom_tokenizer(

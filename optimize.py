@@ -324,6 +324,88 @@ def get_available_models():
     }
 
 
+# ── Checkpoint introspection ──────────────────────────────────
+# Checkpoints are written by training_fusion.py, which can emit either of two
+# classifier heads. The head shape is a property of the saved weights, so it is
+# read back off the state_dict rather than assumed — otherwise loading a "wide"
+# checkpoint into a "standard" head fails with a size mismatch.
+
+def describe_checkpoint(state, meta=None):
+    """Infer (wider_head, num_classes) from a classifier state_dict.
+
+    The wide head has a BatchNorm1d at index 1; the standard head does not.
+    The final Linear's out_features gives the class count.
+    """
+    meta = meta or {}
+    wider_head = meta.get("wider_head")
+    if wider_head is None:
+        wider_head = "1.running_mean" in state
+
+    num_classes = meta.get("num_classes")
+    if not num_classes:
+        linear_out = [
+            v.shape[0] for k, v in state.items()
+            if k.endswith(".weight") and getattr(v, "ndim", 0) == 2
+        ]
+        num_classes = linear_out[-1] if linear_out else len(NIH_LABELS)
+
+    return bool(wider_head), int(num_classes)
+
+
+def build_fusion_model(num_classes, wider_head):
+    """Build the fusion model whose head matches a saved checkpoint.
+
+    Uses training_fusion's model, which supports both head variants. Imported
+    lazily because training_fusion imports from this module.
+    """
+    from training_fusion import DiagnosisFusionModel
+    return DiagnosisFusionModel(num_classes, freeze_encoders=True, wider_head=wider_head)
+
+
+def load_fusion_checkpoint(path=CHECKPOINT_PATH):
+    """Load a fusion checkpoint into a matching model.
+
+    Returns (model, label_list, mode) or (None, None, None) if unusable.
+    """
+    checkpoint = torch.load(path, weights_only=False)
+    state = checkpoint.get("model_state") or {}
+    label_list = checkpoint.get("label_list") or []
+    if not state or not label_list:
+        return None, None, None
+
+    wider_head, num_classes = describe_checkpoint(state, checkpoint)
+    model = build_fusion_model(num_classes, wider_head)
+    model.classifier.load_state_dict(state)
+
+    # Labels and head width must agree, or predictions index the wrong class.
+    if len(label_list) != num_classes:
+        label_list = (label_list + [f"class_{i}" for i in range(num_classes)])[:num_classes]
+
+    return model.eval(), label_list, checkpoint.get("mode", "singlelabel")
+
+
+def _decode_logits(logits, label_list, mode):
+    """Turn raw logits into (label, confidence).
+
+    Multilabel heads are trained with BCEWithLogitsLoss, so each class is an
+    independent sigmoid — a softmax over them would report a normalized share
+    of the total rather than the probability the finding is present.
+    """
+    import numpy as np
+
+    arr = logits.detach().cpu().numpy() if hasattr(logits, "detach") else np.asarray(logits)
+    arr = arr.reshape(-1) if arr.ndim == 1 else arr[0]
+
+    if mode == "multilabel":
+        probs = 1.0 / (1.0 + np.exp(-arr))
+    else:
+        shifted = np.exp(arr - arr.max())
+        probs = shifted / shifted.sum()
+
+    idx = int(np.argmax(probs))
+    return label_list[idx], float(probs[idx])
+
+
 def _infer_fusion_default(image_path, symptoms):
     """Fallback: use default ONNX classifier with stock PyTorch encoders."""
     global _loaded_fusion
@@ -340,18 +422,16 @@ def _infer_fusion_default(image_path, symptoms):
         _loaded_fusion = {
             "model": model.eval(),
             "label_list": label_list,
+            "mode": "singlelabel",
         }
 
     image = Image.open(image_path).convert("RGB")
     m = _loaded_fusion["model"]
-    label_list = _loaded_fusion["label_list"]
 
     with torch.no_grad():
         logits = m([image], [symptoms])
-        probs = torch.softmax(logits, dim=-1)
-        confidence, predicted = torch.max(probs, dim=-1)
 
-    return label_list[predicted.item()], confidence.item()
+    return _decode_logits(logits, _loaded_fusion["label_list"], _loaded_fusion["mode"])
 
 
 def infer_fusion(image_path, symptoms):
@@ -359,15 +439,12 @@ def infer_fusion(image_path, symptoms):
 
     # Priority 1: Trained PyTorch model
     if _loaded_fusion is None and os.path.exists(CHECKPOINT_PATH):
-        from training import DiagnosisFusionModel
-        checkpoint = torch.load(CHECKPOINT_PATH, weights_only=False)
-        label_list = checkpoint.get("label_list", [])
-        if label_list:
-            model = DiagnosisFusionModel(num_conditions=len(label_list))
-            model.classifier.load_state_dict(checkpoint["model_state"])
+        model, label_list, mode = load_fusion_checkpoint(CHECKPOINT_PATH)
+        if model is not None:
             _loaded_fusion = {
-                "model": model.eval(),
+                "model": model,
                 "label_list": label_list,
+                "mode": mode,
             }
 
     # Priority 2: Default model (stock encoders + fresh classifier)
@@ -376,14 +453,11 @@ def infer_fusion(image_path, symptoms):
 
     image = Image.open(image_path).convert("RGB")
     m = _loaded_fusion["model"]
-    label_list = _loaded_fusion["label_list"]
 
     with torch.no_grad():
         logits = m([image], [symptoms])
-        probs = torch.softmax(logits, dim=-1)
-        confidence, predicted = torch.max(probs, dim=-1)
 
-    return label_list[predicted.item()], confidence.item()
+    return _decode_logits(logits, _loaded_fusion["label_list"], _loaded_fusion["mode"])
 
 # ── Full ONNX Pipeline Export ─────────────────────────────────
 
@@ -403,14 +477,7 @@ def _ensure_onnx_deps():
         return True
 
 def _load_fusion_model():
-    from training import DiagnosisFusionModel
-    checkpoint = torch.load(CHECKPOINT_PATH, weights_only=False)
-    label_list = checkpoint.get("label_list", [])
-    if not label_list:
-        return None, None
-    model = DiagnosisFusionModel(num_conditions=len(label_list))
-    model.classifier.load_state_dict(checkpoint["model_state"])
-    model.eval()
+    model, label_list, _ = load_fusion_checkpoint(CHECKPOINT_PATH)
     return model, label_list
 
 class _FullFusionONNXWrapper(torch.nn.Module):
@@ -424,11 +491,18 @@ class _FullFusionONNXWrapper(torch.nn.Module):
 
     def forward(self, pixel_values, input_ids, attention_mask):
         vision_outputs = self.image_encoder(pixel_values)
+        # Deliberately NOT L2-normalized: CLIPModel.get_image_features (what the
+        # head was trained on) returns the raw projection. Normalizing here
+        # would feed the classifier a differently-scaled vector than it saw in
+        # training, so the ONNX export would not match the PyTorch model.
         image_features = self.image_proj(vision_outputs.pooler_output)
-        image_features = image_features / image_features.norm(dim=-1, keepdim=True)
 
         text_outputs = self.symptom_encoder(input_ids, attention_mask=attention_mask)
-        text_features = text_outputs.last_hidden_state.mean(dim=1)
+        # Masked pooling, matching the PyTorch model. The ONNX path pads to a
+        # fixed width of 64, so an unmasked mean would average in ~60 padding
+        # vectors and produce a different embedding than training ever saw.
+        mask = attention_mask.unsqueeze(-1).to(text_outputs.last_hidden_state.dtype)
+        text_features = (text_outputs.last_hidden_state * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
 
         combined = torch.cat([image_features, text_features], dim=-1)
         return self.classifier(combined)
@@ -442,7 +516,7 @@ def export_full_fusion_onnx(output_dir=None, quantize=True):
     from rich.console import Console
     console = Console()
 
-    model, label_list = _load_fusion_model()
+    model, label_list, mode = load_fusion_checkpoint(CHECKPOINT_PATH)
     if model is None:
         console.print("[red]No model or labels found. Train first.[/red]")
         return
@@ -478,9 +552,12 @@ def export_full_fusion_onnx(output_dir=None, quantize=True):
     with open(os.path.join(output_dir, "labels.json"), "w") as f:
         json.dump(label_list, f)
 
+    wider_head, num_classes = describe_checkpoint(model.classifier.state_dict())
+    write_model_meta(output_dir, mode, num_classes, wider_head)
+
     console.print(f"[green]Full ONNX model saved to {onnx_path}[/green]")
     console.print(f"[green]Labels saved to {output_dir}/labels.json[/green]")
-    console.print(f"[green]Model has {len(label_list)} output classes.[/green]")
+    console.print(f"[green]Model has {len(label_list)} output classes ({mode}).[/green]")
 
     if quantize:
         console.print("[cyan]Applying INT8 dynamic quantization...[/cyan]")
@@ -520,7 +597,7 @@ def _infer_fusion_full_onnx(onnx_path, labels_path, image_path, symptoms):
         "attention_mask": attention_mask,
     })[0]
 
-    return _softmax_top1(logits, label_list)
+    return _decode_logits(logits, label_list, read_model_mode(os.path.dirname(onnx_path)))
 
 def _infer_fusion_classifier_onnx(onnx_path, labels_path, image_path, symptoms):
     """Run inference through a classifier-only ONNX head, using cached PyTorch
@@ -545,15 +622,36 @@ def _infer_fusion_classifier_onnx(onnx_path, labels_path, image_path, symptoms):
     session = _get_onnx_session(onnx_path)
     logits = session.run(None, {"features": features})[0]
 
-    return _softmax_top1(logits, label_list)
+    return _decode_logits(logits, label_list, read_model_mode(os.path.dirname(onnx_path)))
 
-def _softmax_top1(logits, label_list):
-    import numpy as np
-    probs = np.exp(logits - logits.max(axis=-1, keepdims=True))
-    probs = probs / probs.sum(axis=-1, keepdims=True)
-    predicted = np.argmax(probs, axis=-1)
-    confidence = float(probs[0, predicted[0]])
-    return label_list[predicted[0]], confidence
+MODEL_META_NAME = "model_meta.json"
+
+
+def write_model_meta(output_dir, mode, num_classes, wider_head):
+    """Record how an exported ONNX model was trained.
+
+    labels.json stays a plain list for backward compatibility, so the decode
+    mode travels in a sidecar next to it.
+    """
+    import json
+    meta = {"mode": mode, "num_classes": num_classes, "wider_head": wider_head}
+    with open(os.path.join(output_dir, MODEL_META_NAME), "w") as f:
+        json.dump(meta, f, indent=2)
+    return meta
+
+
+def read_model_mode(model_dir):
+    """Decode mode for an exported model. Older exports have no sidecar and
+    were all single-label, so that stays the default."""
+    import json
+    path = os.path.join(model_dir, MODEL_META_NAME)
+    if not os.path.exists(path):
+        return "singlelabel"
+    try:
+        with open(path) as f:
+            return json.load(f).get("mode", "singlelabel")
+    except (ValueError, OSError):
+        return "singlelabel"
 
 _onnx_preprocessors_cache = None
 
@@ -674,13 +772,12 @@ def quantize_fusion(output_dir=None, quantize=True):
     console.print("[cyan]The fusion model uses frozen CLIP + BERT encoders.[/cyan]")
     console.print("[cyan]Exporting the classifier head only to ONNX (encoders stay in PyTorch).[/cyan]")
 
-    from training import DiagnosisFusionModel, load_label_list
-
-    label_list = load_label_list()
-    checkpoint = torch.load(CHECKPOINT_PATH, weights_only=False)
-    model = DiagnosisFusionModel(num_conditions=len(label_list))
-    model.classifier.load_state_dict(checkpoint["model_state"])
-    model.eval()
+    # Labels come from the checkpoint, not from re-scanning the CSV — the CSV's
+    # raw diagnosis strings are not the label space the head was trained on.
+    model, label_list, mode = load_fusion_checkpoint(CHECKPOINT_PATH)
+    if model is None:
+        console.print("[red]Checkpoint is missing weights or labels. Train first.[/red]")
+        return
 
     dummy = torch.randn(1, 512 + 768)
     onnx_path = os.path.join(output_dir, "fusion_classifier.onnx")
@@ -691,11 +788,15 @@ def quantize_fusion(output_dir=None, quantize=True):
         input_names=["features"],
         output_names=["logits"],
         opset_version=14,
+        dynamo=False,
     )
     import json
     with open(os.path.join(output_dir, "labels.json"), "w") as f:
         json.dump(label_list, f)
-    console.print(f"[green]  ONNX classifier saved to {output_dir}[/green]")
+
+    wider_head, num_classes = describe_checkpoint(model.classifier.state_dict())
+    write_model_meta(output_dir, mode, num_classes, wider_head)
+    console.print(f"[green]  ONNX classifier saved to {output_dir} ({num_classes} classes, {mode})[/green]")
 
     if quantize:
         console.print("[cyan]  Applying INT8 dynamic quantization...[/cyan]")
