@@ -1,5 +1,6 @@
 import csv
 import os
+import re
 import random
 
 CSV_PATH = "./data/dataset.csv"
@@ -46,9 +47,62 @@ def write_header():
             csv.writer(f).writerow(CSV_COLUMNS)
 
 
+# Dedup index. Image paths are deterministic per source and streaming index
+# ({source}_{i}.jpg), so a re-run regenerates exactly the same rows. Without a
+# guard it appends a second copy of everything it already has - and those
+# duplicates land on BOTH sides of the train/val split, leaking training rows
+# into validation and silently inflating every metric.
+#
+# The key is the WHOLE row, not image_path alone: load_augmented()
+# deliberately pairs existing images with new symptom/diagnosis text, so
+# keying on the path would silently disable augmentation. Only a byte-for-byte
+# repeat of an existing row is a duplicate.
+_ingested_rows = None
+_skipped_duplicates = 0
+
+
+def _row_key(image_path, source, symptoms, diagnosis, labels_str):
+    return (os.path.normcase(os.path.normpath(image_path or "")),
+            (source or ""), (symptoms or ""), (diagnosis or ""), (labels_str or ""))
+
+
+def _load_ingested_rows():
+    """Every row already present in the CSV, as comparable keys."""
+    global _ingested_rows
+    if _ingested_rows is not None:
+        return _ingested_rows
+    seen = set()
+    if os.path.exists(CSV_PATH):
+        try:
+            with open(CSV_PATH, newline="", encoding="utf-8", errors="replace") as f:
+                for row in csv.DictReader(f):
+                    seen.add(_row_key(row.get("image_path", ""), row.get("source", ""),
+                                      row.get("symptoms", ""), row.get("diagnosis", ""),
+                                      row.get("labels", "")))
+        except (OSError, csv.Error):
+            seen = set()
+    _ingested_rows = seen
+    return _ingested_rows
+
+
+def already_ingested(image_path, source="", symptoms="", diagnosis="", labels_str=""):
+    """True if this exact row is already in the dataset."""
+    return _row_key(image_path, source, symptoms, diagnosis, labels_str) in _load_ingested_rows()
+
+
 def append(image_path, source, symptoms, diagnosis, labels_str):
+    """Append one row, skipping an exact repeat of one already present.
+
+    Returns True if a row was written, False if it was a duplicate."""
+    global _skipped_duplicates
+    key = _row_key(image_path, source, symptoms, diagnosis, labels_str)
+    if key in _load_ingested_rows():
+        _skipped_duplicates += 1
+        return False
     with open(CSV_PATH, "a", newline="", encoding="utf-8") as f:
         csv.writer(f).writerow([image_path, source, symptoms, diagnosis, labels_str])
+    _ingested_rows.add(key)
+    return True
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -361,6 +415,28 @@ NIH_LABEL_NAMES = [
 ]
 
 
+def resume_index(source_prefix):
+    """Stream index to resume a source from, based on what is already ingested.
+
+    Image filenames encode the streaming index ({prefix}_{i}.jpg), so the highest
+    one present tells us how far a previous run got. Without this a re-run
+    re-streams and re-decodes every image it already has before reaching new data
+    - correct, thanks to dedup, but it makes a resume look frozen for tens of
+    thousands of rows."""
+    prefix = source_prefix + '_'
+    highest = -1
+    try:
+        for name in os.listdir(IMAGES_DIR):
+            if not (name.startswith(prefix) and name.endswith('.jpg')):
+                continue
+            middle = name[len(prefix):-4]
+            if middle.isdigit():
+                highest = max(highest, int(middle))
+    except OSError:
+        return 0
+    return highest + 1
+
+
 def load_nih_full(max_images=80000):
     print(f"\n{'='*60}")
     print(f"LOADING: NIH ChestX-ray14 FULL - up to {max_images} images")
@@ -377,8 +453,18 @@ def load_nih_full(max_images=80000):
             print(f"  NIH alt also failed: {e2}")
             return 0
 
+    resume_at = resume_index('nih_full')
+    if resume_at:
+        print(f'  Resuming from stream index {resume_at} (already ingested)')
+        try:
+            ds = ds.skip(resume_at)
+        except AttributeError:
+            # Older datasets versions lack .skip on iterable datasets; falling
+            # back to a full stream is slow but dedup keeps it correct.
+            resume_at = 0
+
     written = 0
-    for i, example in enumerate(ds):
+    for i, example in enumerate(ds, start=resume_at):
         if written >= max_images:
             break
         image = example.get("image")
@@ -1250,28 +1336,61 @@ def load_augmented(max_entries=None):
     return written
 
 
-def main():
+# Each entry is (loader, default cap, human label). Caps are per-source limits
+# on how many images to ingest, not download sizes - the full set is ~240k
+# images and hundreds of gigabytes.
+SOURCES = [
+    ("chexpert", 50000, "CheXpert"),
+    ("padchest", 40000, "PadChest"),
+    ("vindr", 18000, "VinDr-CXR"),
+    ("chexphoto", 10000, "CheXphoto"),
+    ("siim_pneumothorax", 12000, "SIIM Pneumothorax"),
+    ("rsna_pneumonia", 30000, "RSNA Pneumonia"),
+    ("nih_full", 80000, "NIH ChestX-ray14"),
+]
+
+
+def main(only=None, scale=1.0, dry_run=False, include_augmented=True):
+    total_images = sum(int(cap * scale) for name, cap, _ in SOURCES
+                       if only is None or name in only)
+    selected = [(n, c, label) for n, c, label in SOURCES if only is None or n in only]
+
+    print(f"Planned ingest: {len(selected)} source(s), up to {total_images:,} images")
+    for name, cap, label in selected:
+        print(f"  {label:<22} up to {int(cap * scale):,}")
+    print()
+    print("This downloads tens to hundreds of GB and can take many hours.")
+
+    if dry_run:
+        print()
+        print("Dry run - nothing downloaded. Re-run with --yes to proceed.")
+        return count_existing()
+
     pre_count = count_existing()
+    print()
     print(f"Existing dataset: {pre_count} rows")
 
     write_header()
 
     total = pre_count
 
-    total += load_chexpert(max_images=50000)
-    total += load_padchest(max_images=40000)
-    total += load_vindr(max_images=18000)
-    total += load_chexphoto(max_images=10000)
-    total += load_siim_pneumothorax(max_images=12000)
-    total += load_rsna_pneumonia(max_images=30000)
-    total += load_nih_full(max_images=80000)
-    total += load_augmented()
+    loaders = {
+        "chexpert": load_chexpert, "padchest": load_padchest, "vindr": load_vindr,
+        "chexphoto": load_chexphoto, "siim_pneumothorax": load_siim_pneumothorax,
+        "rsna_pneumonia": load_rsna_pneumonia, "nih_full": load_nih_full,
+    }
+    for name, cap, _ in selected:
+        total += loaders[name](max_images=int(cap * scale))
+    if include_augmented:
+        total += load_augmented()
 
     print(f"\n{'='*60}")
     print(f"EXPANSION COMPLETE")
     print(f"{'='*60}")
+    total = count_existing()  # authoritative: loaders count processed, not written
     print(f"  Previous rows: {pre_count}")
     print(f"  New rows:      {total - pre_count}")
+    print(f"  Skipped dupes: {_skipped_duplicates} (already ingested)")
     print(f"  Total rows:    {total}")
 
     img_count = len([f for f in os.listdir(IMAGES_DIR) if f.endswith((".jpg", ".jpeg", ".png"))])
@@ -1288,4 +1407,24 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Expand data/dataset.csv from public chest X-ray datasets. "
+                    "Downloads tens to hundreds of GB - requires --yes to run.")
+    parser.add_argument("--yes", action="store_true",
+                        help="Actually download. Without it this only prints the plan.")
+    parser.add_argument("--only", nargs="+", choices=[n for n, _, _ in SOURCES],
+                        help="Restrict to specific sources")
+    parser.add_argument("--scale", type=float, default=1.0,
+                        help="Fraction of each source's cap to ingest, e.g. 0.05 for a small trial")
+    parser.add_argument("--no-augmented", dest="no_augmented", action="store_true",
+                        help="Skip synthetic augmented rows. They pair random existing "
+                             "images with new text, so they grow on every run.")
+    args = parser.parse_args()
+
+    # Default to a dry run. Previously any invocation - including a mistyped
+    # flag, or --help, which argparse never saw because there was no parser -
+    # immediately began downloading ~240k images.
+    main(only=args.only, scale=args.scale, dry_run=not args.yes,
+         include_augmented=not args.no_augmented)
