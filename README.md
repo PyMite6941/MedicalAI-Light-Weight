@@ -189,6 +189,74 @@ Interaction data source: [DDInter 2.0](http://ddinter.scbdd.com) (Zhao et al.), 
 non-commercial use only, downloaded on demand rather than bundled in this repository. Every result
 carries a disclaimer: this is a screening aid, not a substitute for a pharmacist or clinician.
 
+## Patient Context: Profiles, Allergies, Geography, Formulary
+
+The X-ray model is trained on the *stable* task - what a radiograph looks like.
+Everything volatile (drug interactions, allergy cross-reactivity, disease
+prevalence, what a clinic has in stock) is **runtime lookup data, never baked
+into weights**, so it can be corrected without retraining.
+
+```bash
+# Create a profile. Stored as plain CSV in data/profiles.csv so a clinic can
+# read and edit it in a spreadsheet. Never uploaded anywhere; gitignored.
+python profiles.py --add --name "A. Patient" --age 54 --sex F     --continent Asia --country Thailand     --allergies "penicillin, sulfa" --medications "warfarin|lisinopril"
+
+# Screen proposed drugs against that profile's allergies AND current meds.
+python allergies.py --profile p1 --drugs amoxicillin ibuprofen
+```
+
+Allergy screening separates **direct** hits (the drug is the allergen, or in its
+class) from **cross-reactive** ones (a different class that shares enough
+structure), because the risks differ by an order of magnitude.
+
+### Geographic context
+
+Disease probability is not uniform worldwide. The model inherits its training
+population's prior - "tuberculosis is rare" - which is wrong, and wrong in the
+dangerous direction, wherever TB is endemic.
+
+```bash
+python epidemiology.py --profile p1          # adjust predictions for the profile's region
+python epidemiology.py --country Kenya --continent Africa --endemic
+```
+
+Prior correction is applied to the logits and **damped** (default `DAMPING=0.5`):
+the untempered correction can turn an 8% finding into 80% on geography alone,
+which is mathematically right and clinically reckless. Original and adjusted
+probabilities are always shown side by side - geography never silently rewrites
+a prediction.
+
+### Clinic formulary
+
+A remote clinic has whatever is on the shelf. This narrows that shelf and flags
+what would harm this specific patient. It deliberately outputs **no doses,
+routes, or durations** - it is a screen, not a prescriber.
+
+```bash
+python formulary.py --init                                  # example stock list
+python formulary.py --condition Pneumonia --profile p1
+```
+
+### Data provenance and freshness
+
+Every downloaded dataset records where it came from, when, and its sha256.
+Sources are restricted to a hard-coded allowlist (DDInter, NLM RxNorm/DailyMed,
+WHO, EMBL-EBI, Disease Ontology); anything else is refused *before* a request is
+made. Each dataset has a staleness window, and the app always states how old its
+data is rather than presenting it as current.
+
+```bash
+python provenance.py        # freshness + licence report for every dataset
+```
+
+Licences are tracked because they constrain the project: DDInter is
+**CC BY-NC-SA (non-commercial)**, while the NLM sources are US-government public
+domain.
+
+`csv_safety.py` guards every user-supplied value written to CSV. Spreadsheets
+execute cells beginning `=`, `+`, `-`, or `@`, so those are prefixed on write and
+unprefixed on read - inert in Excel, unchanged inside the app.
+
 ## Bone X-ray (experimental)
 
 A second, separate model path for extremity X-rays (hand/leg/hip/shoulder), screening for fracture

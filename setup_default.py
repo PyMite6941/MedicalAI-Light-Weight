@@ -12,6 +12,11 @@ import json
 import os
 import shutil
 
+# Imported for its side effects before any torch work: caps CPU threads, enables
+# offline model loading, and makes stdout/stderr survive the emoji that torch's
+# ONNX exporter prints on a legacy Windows codepage.
+import optimize  # noqa: F401
+
 DEFAULT_DIR = os.path.join("models", "default")
 NIH_LABELS = [
     "No Finding", "Atelectasis", "Cardiomegaly", "Effusion", "Infiltration",
@@ -46,6 +51,10 @@ def _export_classifier_onnx():
         input_names=["features"],
         output_names=["logits"],
         opset_version=14,
+        # Legacy exporter: the dynamo path emits opset 18 and the down-converter
+        # has no adapter for Identity, so the export fails outright. Same fix as
+        # optimize.py.
+        dynamo=False,
     )
     return onnx_path
 
@@ -69,7 +78,6 @@ def _export_full_onnx():
                 self.vision_encoder = clip.vision_model
                 self.visual_projection = clip.visual_projection
                 self.text_encoder = bert
-                self.text_pooler = bert.pooler
                 self.classifier = nn.Sequential(
                     nn.Linear(512 + 768, 256),
                     nn.ReLU(),
@@ -80,11 +88,20 @@ def _export_full_onnx():
 
             def forward(self, pixel_values, input_ids, attention_mask):
                 v_out = self.vision_encoder(pixel_values)
+                # Deliberately NOT L2-normalized: the trained fusion model feeds
+                # raw projected features to the head, so normalizing here would
+                # make the default export behave differently from the real one.
                 v_feat = self.visual_projection(v_out.pooler_output)
-                v_feat = v_feat / v_feat.norm(dim=-1, keepdim=True)
 
                 t_out = self.text_encoder(input_ids, attention_mask=attention_mask)
-                t_feat = self.text_pooler(t_out.last_hidden_state[:, 0, :])
+                # Masked mean pooling, matching training_fusion.masked_mean_pool.
+                # Averaging over padding would make a sentence's embedding depend
+                # on how much padding shared its batch. BertPooler is not used: it
+                # expects the full [B, seq, 768] hidden states and slices CLS
+                # itself, so handing it an already-sliced [B, 768] collapses the
+                # tensor and the projection matmul fails outright.
+                mask = attention_mask.unsqueeze(-1).to(t_out.last_hidden_state.dtype)
+                t_feat = (t_out.last_hidden_state * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
 
                 combined = torch.cat([v_feat, t_feat], dim=-1)
                 return self.classifier(combined)
@@ -102,6 +119,7 @@ def _export_full_onnx():
             input_names=["pixel_values", "input_ids", "attention_mask"],
             output_names=["logits"],
             opset_version=14,
+            dynamo=False,
             dynamic_axes={
                 "input_ids": {0: "batch_size", 1: "seq_len"},
                 "attention_mask": {0: "batch_size", 1: "seq_len"},
@@ -110,7 +128,15 @@ def _export_full_onnx():
             },
         )
         return onnx_path
+    except ImportError as e:
+        # The only cause the caller may legitimately describe as a missing
+        # dependency.
+        _export_full_onnx.failure = f"transformers/torch not available: {e}"
+        return None
     except Exception as e:
+        # Anything else is a real export failure. Reporting it as a missing
+        # dependency sends the user to fix the wrong problem entirely.
+        _export_full_onnx.failure = f"{type(e).__name__}: {e}"
         return None
 
 
@@ -173,7 +199,10 @@ def main():
         console.print(f"  [green]{full_path}[/green] ({size:.0f} MB)")
         _quantize(full_path, console)
     else:
-        console.print("  [yellow]Full pipeline ONNX export skipped (no transformers available)[/yellow]")
+        reason = getattr(_export_full_onnx, "failure", "unknown reason")
+        console.print(f"  [yellow]Full pipeline ONNX export skipped - {reason}[/yellow]")
+        console.print("    The classifier-only ONNX above still works; the full "
+                      "pipeline is the torch-free variant.")
         console.print("  [yellow]  Run 'python quantization.py --mode export-full' after training for this.[/yellow]")
 
     console.print()

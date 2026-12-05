@@ -4,7 +4,7 @@ Offline drug-drug interaction checker for MedicalAI - Light Weight.
 Two tiers, both fully offline once set up:
 
 1. A small built-in seed set (~35 classic, extremely well-established
-   interactions taught in every pharmacology course — warfarin+NSAIDs,
+   interactions taught in every pharmacology course - warfarin+NSAIDs,
    MAOIs+SSRIs, ACE inhibitors+potassium-sparing diuretics, etc.). Zero
    download required; this is what a fresh install has on day one.
 
@@ -16,7 +16,7 @@ Two tiers, both fully offline once set up:
    once while online; after that, every lookup is a local, offline
    indexed SQLite query (~5-6 MB on disk).
 
-This module never phones home on its own — downloading is an explicit,
+This module never phones home on its own - downloading is an explicit,
 one-time, user-initiated action, consistent with the app being
 offline-first with online mode only for fetching material.
 """
@@ -45,14 +45,14 @@ DISCLAIMER = (
 
 ATTRIBUTION = (
     "Extended interaction data from DDInter 2.0 (http://ddinter.scbdd.com), "
-    "CC BY-NC-SA 4.0 — non-commercial use only, shared here for offline lookup, "
+    "CC BY-NC-SA 4.0 - non-commercial use only, shared here for offline lookup, "
     "not redistributed as part of this repository."
 )
 
 # ── Built-in seed set: works with zero download ────────────────────────
 # Keyed by a frozenset of two normalized drug names. These are standard,
 # high-confidence interactions found in any major pharmacology reference
-# (e.g. Beers Criteria, standard drug interaction teaching) — not edge
+# (e.g. Beers Criteria, standard drug interaction teaching) - not edge
 # cases, so they're safe to hand-curate rather than requiring a download.
 
 BUILT_IN_SEED = [
@@ -92,11 +92,34 @@ BUILT_IN_SEED = [
     ("prednisone", "ibuprofen", LEVEL_MODERATE, "Corticosteroid + NSAID: additive GI ulceration/bleeding risk."),
     ("warfarin", "acetaminophen", LEVEL_MODERATE, "Regular high-dose acetaminophen can potentiate warfarin's anticoagulant effect."),
     ("spironolactone", "potassium chloride", LEVEL_MAJOR, "Potassium-sparing diuretic + potassium supplement: high risk of hyperkalemia."),
+    # Antibiotic-warfarin interactions. These matter disproportionately in the
+    # formulary screen: warfarin is common, and the antibiotics a clinic reaches
+    # for in pneumonia are exactly the ones that potentiate it. Omitting them
+    # would let the tool recommend a stocked antibiotic that raises INR.
+    ("warfarin", "ciprofloxacin", LEVEL_MAJOR, "Fluoroquinolones inhibit warfarin metabolism and disrupt gut flora; INR can rise sharply."),
+    ("warfarin", "levofloxacin", LEVEL_MAJOR, "Fluoroquinolones inhibit warfarin metabolism and disrupt gut flora; INR can rise sharply."),
+    ("warfarin", "moxifloxacin", LEVEL_MAJOR, "Fluoroquinolones inhibit warfarin metabolism and disrupt gut flora; INR can rise sharply."),
+    ("warfarin", "clarithromycin", LEVEL_MAJOR, "Macrolide inhibits warfarin metabolism (CYP3A4), raising INR and bleeding risk."),
+    ("warfarin", "erythromycin", LEVEL_MAJOR, "Macrolide inhibits warfarin metabolism (CYP3A4), raising INR and bleeding risk."),
+    ("warfarin", "metronidazole", LEVEL_MAJOR, "Strongly inhibits warfarin metabolism (CYP2C9); marked INR rise."),
+    ("warfarin", "trimethoprim-sulfamethoxazole", LEVEL_MAJOR, "Inhibits warfarin metabolism and displaces protein binding; high bleeding risk."),
+    ("warfarin", "azithromycin", LEVEL_MODERATE, "Reported INR elevation; less potent than other macrolides but monitor."),
+    ("warfarin", "doxycycline", LEVEL_MODERATE, "Tetracyclines can potentiate warfarin, raising INR."),
+    ("warfarin", "isoniazid", LEVEL_MODERATE, "Isoniazid inhibits warfarin metabolism, raising INR."),
+    # Rifampin is the mirror image and is easy to miss: it LOWERS anticoagulant
+    # effect, so the danger is clot rather than bleed. Already covered above for
+    # warfarin; these are the TB-regimen companions a clinic will stock with it.
+    ("rifampin", "isoniazid", LEVEL_MINOR, "Standard combined TB therapy; additive hepatotoxicity warrants LFT monitoring."),
+    ("isoniazid", "phenytoin", LEVEL_MODERATE, "Isoniazid inhibits phenytoin metabolism, risking phenytoin toxicity."),
 ]
 
 
 def normalize_name(name):
-    n = name.strip().lower()
+    # Tolerate None/non-string: callers pass values straight from user
+    # profiles and CSVs, and a safety screen must not crash on bad input.
+    if not name:
+        return ""
+    n = str(name).strip().lower()
     n = re.sub(r"\s+", " ", n)
     return n
 
@@ -156,7 +179,7 @@ def check_interaction(drug_a, drug_b):
     """Check a single drug pair. Checks the downloaded database first (if
     present) since it's far more complete, then falls back to the
     built-in seed set. Returns None if nothing is known about the pair
-    (this is NOT the same as "confirmed safe" — see DISCLAIMER)."""
+    (this is NOT the same as "confirmed safe" - see DISCLAIMER)."""
     if db_available():
         try:
             conn = _connect()
@@ -184,7 +207,7 @@ def check_medication_list(medications):
     Returns (interactions, unrecognized) where `interactions` is a list of
     dicts {drug_a, drug_b, level, note, source} for every pair with a
     known interaction, and `unrecognized` lists names not found in either
-    the downloaded database or the built-in set (not necessarily unsafe —
+    the downloaded database or the built-in set (not necessarily unsafe -
     just nothing on file, e.g. a misspelling or a very new drug).
     """
     names = [m.strip() for m in medications if m and m.strip()]
@@ -245,7 +268,7 @@ def format_interaction(result):
     level = result["level"]
     line = f"{result['drug_a']} + {result['drug_b']}: {level}"
     if result.get("note"):
-        line += f" — {result['note']}"
+        line += f" - {result['note']}"
     line += f" (source: {result['source']})"
     return line
 
@@ -254,7 +277,7 @@ def format_interaction(result):
 
 def download_and_build_db(progress=True):
     """Fetch DDInter 2.0's CSVs and build a compact, indexed local SQLite
-    database. One-time, explicit, online action — everything after this
+    database. One-time, explicit, online action - everything after this
     runs fully offline. Safe to re-run (rebuilds from scratch)."""
     try:
         from rich.console import Console
@@ -275,15 +298,26 @@ def download_and_build_db(progress=True):
     p(f"[cyan]Downloading DDInter 2.0 drug-interaction data ({len(DDINTER_ATC_CODES)} files, ~13 MB)...[/cyan]")
     p(f"[dim]{ATTRIBUTION}[/dim]")
 
+    from provenance import check_source_allowed, record_pull, UntrustedSourceError
+
     rows = []
+    raw_payloads = []
     for code in DDINTER_ATC_CODES:
         url = f"{DDINTER_BASE_URL}/ddinter_downloads_code_{code}.csv"
+        # Verify the host is on the allowlist BEFORE any request goes out, so a
+        # tampered or mistyped base URL can never become the app's drug-safety data.
+        try:
+            check_source_allowed(url)
+        except UntrustedSourceError as e:
+            p(f"[red]{e}[/red]")
+            return False
         try:
             resp = requests.get(url, timeout=60)
             resp.raise_for_status()
         except Exception as e:
             p(f"[yellow]  Skipped code {code}: {e}[/yellow]")
             continue
+        raw_payloads.append(resp.content)
 
         text = resp.content.decode("utf-8", errors="replace")
         reader = csv.DictReader(text.splitlines())
@@ -336,7 +370,20 @@ def download_and_build_db(progress=True):
     conn.close()
 
     size_mb = os.path.getsize(DB_PATH) / 1024 / 1024
+
+    # Record what was pulled, from where, and when. Without this the app cannot
+    # tell the user how old its drug-safety data is.
+    record = record_pull(
+        dataset="drug_interactions",
+        source_url=f"{DDINTER_BASE_URL}/ddinter_downloads_code_*.csv",
+        row_count=len(dedup_pairs),
+        payload=b"".join(raw_payloads),
+        notes=f"{len(drug_ids)} drugs across ATC codes {','.join(DDINTER_ATC_CODES)}",
+    )
+
     p(f"[green]Done. {len(drug_ids)} drugs, {len(dedup_pairs)} interaction pairs, {size_mb:.1f} MB at {DB_PATH}[/green]")
+    p(f"[dim]Recorded pull: {record['fetched_at']} from {record['source_name']} "
+      f"(sha256 {record['sha256'][:12]}...)[/dim]")
     p("[dim]All future lookups run fully offline against this file.[/dim]")
     return True
 
@@ -362,6 +409,6 @@ if __name__ == "__main__":
         print()
         print(DISCLAIMER)
         if not db_available():
-            print("(Using the small built-in reference set only — run --download for full coverage.)")
+            print("(Using the small built-in reference set only - run --download for full coverage.)")
     else:
         parser.print_help()

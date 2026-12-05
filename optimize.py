@@ -1,5 +1,6 @@
 import gc
 import os
+import sys
 import threading
 
 import psutil
@@ -24,9 +25,60 @@ NIH_LABELS = [
     "Edema", "Emphysema", "Fibrosis", "Pleural_Thickening", "Hernia",
 ]
 
+# ── Console encoding safety ───────────────────────────────────
+# Windows consoles default to a legacy codepage (cp1252 here). Third-party
+# libraries print characters it cannot encode - PyTorch's ONNX exporter emits
+# check marks, and transformers uses arrows - and the resulting
+# UnicodeEncodeError kills the process mid-export. This is not hypothetical:
+# it crashed setup_default.py, the first script a new user runs.
+#
+# We cannot control what those libraries print, so we make the streams
+# unbreakable instead: unencodable characters degrade to a replacement glyph
+# rather than raising. Encoding is left alone so terminals that do support
+# UTF-8 keep rendering properly.
+
+def _make_console_unbreakable():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None and hasattr(stream, "reconfigure"):
+                stream.reconfigure(errors="replace")
+        except (ValueError, OSError):
+            # Detached or redirected streams may refuse; never fatal.
+            pass
+
+
+_make_console_unbreakable()
+
 _loaded_blip = None
 _loaded_fusion = None
 _fusion_encoders = None  # CLIP+BERT encoders, cached for the classifier-only ONNX path
+
+# ── Offline-first model loading ───────────────────────────────
+# transformers revalidates every cached file against huggingface.co on load.
+# With no network that is not a fast failure: each file retries five times with
+# exponential backoff, so an offline launch stalls for minutes per model before
+# falling back to the very cache it already had. This app is offline-first and
+# ships to machines with no connectivity, so once a model is in the local cache
+# we tell the hub not to phone home at all.
+#
+# Only set when the user has not chosen explicitly, so `HF_HUB_OFFLINE=0`
+# still forces a refresh (e.g. to pick up a new model revision).
+
+def _default_to_offline_when_cached():
+    for var in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        if var in os.environ:
+            return False
+    hub_cache = os.environ.get("HF_HOME") or os.path.join(
+        os.path.expanduser("~"), ".cache", "huggingface"
+    )
+    if not os.path.isdir(os.path.join(hub_cache, "hub")):
+        return False
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    return True
+
+
+OFFLINE_MODE = _default_to_offline_when_cached()
 
 # ── CPU Thread Control ────────────────────────────────────────
 # Threads are capped at half the logical cores everywhere (torch, ONNX
@@ -634,10 +686,48 @@ def write_model_meta(output_dir, mode, num_classes, wider_head):
     mode travels in a sidecar next to it.
     """
     import json
-    meta = {"mode": mode, "num_classes": num_classes, "wider_head": wider_head}
+    meta = {"mode": mode, "num_classes": num_classes, "wider_head": wider_head,
+            "source_checkpoint_sha256": checkpoint_fingerprint()}
     with open(os.path.join(output_dir, MODEL_META_NAME), "w") as f:
         json.dump(meta, f, indent=2)
     return meta
+
+
+def checkpoint_fingerprint(path=CHECKPOINT_PATH):
+    """sha256 of the live checkpoint file, or None if it is missing."""
+    import hashlib
+    if not os.path.exists(path):
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def onnx_export_is_stale(model_dir):
+    """True when `model_dir` was exported from a different checkpoint than the
+    one currently on disk.
+
+    Retraining writes a new checkpoint but leaves previously exported ONNX
+    artifacts untouched. Since the UI prefers ONNX when it is present, a retrain
+    would otherwise silently keep serving the superseded model - the user sees
+    "trained" and gets the old weights. Exports predating this field return
+    False, since nothing can be concluded about them.
+    """
+    import json
+    path = os.path.join(model_dir, MODEL_META_NAME)
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path) as f:
+            recorded = json.load(f).get("source_checkpoint_sha256")
+    except (ValueError, OSError):
+        return False
+    if not recorded:
+        return False
+    current = checkpoint_fingerprint()
+    return current is not None and current != recorded
 
 
 def read_model_mode(model_dir):
@@ -683,6 +773,13 @@ def infer_fusion_onnx(image_path, symptoms, model_dir=None):
             onnx_path = os.path.join(d, fname)
             labels_path = os.path.join(d, "labels.json")
             if os.path.exists(onnx_path) and os.path.exists(labels_path):
+                if onnx_export_is_stale(d):
+                    return None, (
+                        f"ONNX model in {d} was exported from an older checkpoint than the one "
+                        f"now on disk, so it would return superseded predictions. Re-export with "
+                        f"'python quantization.py --mode export-full', or disable ONNX to use "
+                        f"PyTorch directly."
+                    )
                 return _infer_fusion_full_onnx(onnx_path, labels_path, image_path, symptoms)
 
     classifier_dirs = [d for d in (model_dir, FUSION_ONNX_DIR, DEFAULT_MODEL_DIR) if d]
@@ -691,6 +788,13 @@ def infer_fusion_onnx(image_path, symptoms, model_dir=None):
             onnx_path = os.path.join(d, fname)
             labels_path = os.path.join(d, "labels.json")
             if os.path.exists(onnx_path) and os.path.exists(labels_path):
+                if onnx_export_is_stale(d):
+                    return None, (
+                        f"ONNX model in {d} was exported from an older checkpoint than the one "
+                        f"now on disk, so it would return superseded predictions. Re-export with "
+                        f"'python quantization.py --mode export', or disable ONNX to use "
+                        f"PyTorch directly."
+                    )
                 return _infer_fusion_classifier_onnx(onnx_path, labels_path, image_path, symptoms)
 
     return None, "No ONNX model found. Run 'python setup_default.py' or 'python quantization.py --mode export-full'."

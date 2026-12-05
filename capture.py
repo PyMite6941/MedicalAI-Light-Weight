@@ -200,5 +200,13 @@ def pick_image():
 
 
 if __name__ == "__main__":
+    import argparse
+
+    # Without a parser, "--help" fell straight into the interactive picker,
+    # which then failed outright on any non-interactive stdin.
+    parser = argparse.ArgumentParser(
+        description="Interactively pick or capture an X-ray image (camera, file browser, path entry, or DICOM).")
+    parser.parse_args()
+
     path, msg = pick_image()
     print(msg)

@@ -6,6 +6,7 @@ import os
 import random
 import time
 from collections import Counter
+from datetime import datetime, timezone
 
 import torch
 import torch.nn as nn
@@ -118,7 +119,7 @@ def map_to_canonical(label_name):
 
     Exact matches always win. Only when there's no exact match do we fall
     back to substring matching, and then we prefer the *longest* (most
-    specific) key — otherwise a broad label like "Effusion" would shadow
+    specific) key - otherwise a broad label like "Effusion" would shadow
     a more specific one like "Pericardial_Effusion" simply because it
     appears earlier in CANONICAL_LABELS.
     """
@@ -421,7 +422,7 @@ def masked_mean_pool(last_hidden_state, attention_mask):
     """Average token vectors over real tokens only.
 
     A plain .mean(dim=1) also averages in the padding positions, which makes a
-    sentence's embedding depend on how much padding it happened to get — so the
+    sentence's embedding depend on how much padding it happened to get - so the
     same text encodes differently depending on the longest item in its batch,
     and differently again at inference where padding goes to a fixed width.
     Masking removes that coupling and makes encoding reproducible.
@@ -469,7 +470,7 @@ class DiagnosisFusionModel(nn.Module):
         device = next(self.image_encoder.parameters()).device
         inputs = {k: v.to(device) for k, v in inputs.items()}
         with torch.no_grad():
-            return self.image_encoder.get_image_features(**inputs).pooler_output
+            return self.image_encoder.get_image_features(**inputs)
 
     def encode_symptoms(self, symptom_texts):
         inputs = self.symptom_tokenizer(
@@ -488,7 +489,64 @@ class DiagnosisFusionModel(nn.Module):
         return self.classifier(combined)
 
 
-def train(epochs, batch_size, lr, val_split, use_amp, grad_accum, mode, wider_head):
+def macro_auroc(logits, targets):
+    """Threshold-free macro-AUROC over classes that have both a positive and a
+    negative in this split.
+
+    BCE is a poor model-selection metric here: with ~1.6% of label slots
+    positive, a model can improve its ranking of findings substantially while
+    its BCE barely moves, because the loss is dominated by the easy negatives.
+    Two different image encoders measured identical BCE (0.0434) while differing
+    by 0.05 macro-AUROC - selecting on loss alone is blind to exactly the
+    improvement we care about. Classes with no positives are skipped rather than
+    scored 0.5, so they neither help nor hurt.
+    """
+    import numpy as np
+
+    scores = logits.detach().cpu().numpy()
+    y_true = targets.detach().cpu().numpy()
+    aucs = []
+    for c in range(y_true.shape[1]):
+        y, s = y_true[:, c], scores[:, c]
+        npos = y.sum()
+        if npos == 0 or npos == len(y):
+            continue
+        order = np.argsort(s)
+        y_sorted = y[order]
+        ranks = np.arange(1, len(y) + 1)
+        nneg = len(y) - npos
+        aucs.append((ranks[y_sorted == 1].sum() - npos * (npos + 1) / 2) / (npos * nneg))
+    return (float(sum(aucs) / len(aucs)) if aucs else float("nan")), len(aucs)
+
+
+def _existing_checkpoint_score():
+    """Return (val_loss, split_seed, val_split, val_auroc) of the live
+    checkpoint, or None. val_auroc is None on checkpoints predating it.
+
+    Older checkpoints predate metric tracking and carry no val_loss; those are
+    reported as None so they are simply replaced rather than compared against.
+    """
+    if not os.path.exists(CHECKPOINT_PATH):
+        return None
+    try:
+        existing = torch.load(CHECKPOINT_PATH, weights_only=False, map_location="cpu")
+    except Exception:
+        return None
+    if "val_loss" not in existing:
+        return None
+    auroc = existing.get("val_auroc")
+    dataset_rows = (existing.get("train_rows") or 0) + (existing.get("val_rows") or 0)
+    return (
+        float(existing["val_loss"]),
+        existing.get("split_seed"),
+        float(existing.get("val_split", -1.0)),
+        float(auroc) if auroc is not None else None,
+        int(dataset_rows),
+    )
+
+
+def train(epochs, batch_size, lr, val_split, use_amp, grad_accum, mode, wider_head,
+          seed=42, force_save=False):
     from rich.console import Console
     from rich.table import Table
     from rich.progress import Progress, BarColumn, TextColumn, TimeElapsedColumn
@@ -523,7 +581,7 @@ def train(epochs, batch_size, lr, val_split, use_amp, grad_accum, mode, wider_he
 
     # The encoders are frozen, so their outputs are identical on every epoch.
     # Encode once, then train the head on the cached vectors. Encoders stay in
-    # eval() mode throughout — they are feature extractors, and leaving their
+    # eval() mode throughout - they are feature extractors, and leaving their
     # dropout active would inject noise into features that are supposed to be
     # fixed (and would differ from how they run at inference).
     model.eval()
@@ -550,7 +608,7 @@ def train(epochs, batch_size, lr, val_split, use_amp, grad_accum, mode, wider_he
         f"({len(image_features)} images, {len(text_table)} distinct symptom strings)[/green]"
     )
 
-    # Encoders are no longer needed — free them before training the head.
+    # Encoders are no longer needed - free them before training the head.
     classifier = model.classifier
     del model
     gc.collect()
@@ -558,7 +616,13 @@ def train(epochs, batch_size, lr, val_split, use_amp, grad_accum, mode, wider_he
     cached_dataset = CachedFusionDataset(image_features, text_table, label_tensors, row_texts)
     val_size = max(int(val_split * len(cached_dataset)), 1)
     train_size = len(cached_dataset) - val_size
-    train_subset, val_subset = random_split(cached_dataset, [train_size, val_size])
+    # Seeded split: an unseeded split reshuffles every run, which makes val
+    # losses from different runs scores on different test sets - and therefore
+    # not comparable, so "is this checkpoint better?" becomes unanswerable.
+    split_generator = torch.Generator().manual_seed(seed)
+    train_subset, val_subset = random_split(
+        cached_dataset, [train_size, val_size], generator=split_generator
+    )
 
     train_loader = DataLoader(train_subset, batch_size=batch_size, shuffle=True, collate_fn=collate_cached)
     val_loader = DataLoader(val_subset, batch_size=batch_size, shuffle=False, collate_fn=collate_cached)
@@ -573,6 +637,7 @@ def train(epochs, batch_size, lr, val_split, use_amp, grad_accum, mode, wider_he
         loss_fn = nn.CrossEntropyLoss()
 
     best_val = float("inf")
+    best_auroc = float("-inf")
     best_state = None
 
     for epoch in range(epochs):
@@ -615,6 +680,7 @@ def train(epochs, batch_size, lr, val_split, use_amp, grad_accum, mode, wider_he
 
         classifier.eval()
         val_loss = 0.0
+        val_logits, val_targets = [], []
         with torch.no_grad():
             for features, labels in val_loader:
                 if has_gpu:
@@ -622,12 +688,25 @@ def train(epochs, batch_size, lr, val_split, use_amp, grad_accum, mode, wider_he
                     labels = labels.to(device, non_blocking=True)
                 logits = classifier(features)
                 val_loss += loss_fn(logits, labels).item()
+                val_logits.append(logits.detach().cpu())
+                val_targets.append(labels.detach().cpu())
         avg_val_loss = val_loss / len(val_loader)
+        if mode == "multilabel":
+            avg_val_auroc, scored_classes = macro_auroc(
+                torch.cat(val_logits), torch.cat(val_targets))
+        else:
+            avg_val_auroc, scored_classes = float("nan"), 0
         scheduler.step()
 
-        # Keep the best-validating epoch, not merely the last one.
-        if avg_val_loss < best_val:
+        # Keep the best-validating epoch, not merely the last one. For
+        # multilabel we rank by AUROC rather than loss (see macro_auroc).
+        if mode == "multilabel" and avg_val_auroc == avg_val_auroc:  # not NaN
+            improved = avg_val_auroc > best_auroc
+        else:
+            improved = avg_val_loss < best_val
+        if improved:
             best_val = avg_val_loss
+            best_auroc = avg_val_auroc
             best_state = {k: v.detach().cpu().clone() for k, v in classifier.state_dict().items()}
             marker = "  <- best"
         else:
@@ -637,25 +716,86 @@ def train(epochs, batch_size, lr, val_split, use_amp, grad_accum, mode, wider_he
         table.add_column("Metric", style="cyan")
         table.add_column("Value", style="green")
         table.add_row("Train loss", f"{avg_train_loss:.4f}")
-        table.add_row("Val loss", f"{avg_val_loss:.4f}{marker}")
+        table.add_row("Val loss", f"{avg_val_loss:.4f}")
+        if mode == "multilabel" and avg_val_auroc == avg_val_auroc:
+            table.add_row("Val AUROC", f"{avg_val_auroc:.4f}{marker}  ({scored_classes} classes)")
         table.add_row("LR", f"{scheduler.get_last_lr()[0]:.6f}")
         _console.print(table)
 
     if best_state is not None:
         classifier.load_state_dict(best_state)
-        _console.print(f"[cyan]Restored best checkpoint (val loss {best_val:.4f})[/cyan]")
+        _console.print(f"[cyan]Restored best checkpoint (val loss {best_val:.4f}, "
+                       f"AUROC {best_auroc:.4f})[/cyan]")
 
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
+
+    # Promote-if-better: only replace the live checkpoint when the new run
+    # actually validates better. Comparing val losses is only meaningful when
+    # both runs used the same split, so an older checkpoint trained on a
+    # different seed/split is treated as incomparable rather than beaten.
+    previous = _existing_checkpoint_score()
+    if previous is not None and not force_save:
+        prev_val, prev_seed, prev_split, prev_auroc, prev_rows = previous
+        # The dataset itself must match too. A val loss computed over 9,847 rows
+        # says nothing about one computed over 56,774 different rows - treating
+        # them as comparable could keep a weaker model trained on less data.
+        current_rows = train_size + val_size
+        comparable = (prev_seed == seed
+                      and abs(prev_split - val_split) < 1e-9
+                      and (prev_rows == 0 or prev_rows == current_rows))
+        # Rank by AUROC when both sides have it, since loss cannot distinguish
+        # models that differ meaningfully in ranking quality.
+        use_auroc = (prev_auroc is not None and best_auroc == best_auroc
+                     and best_auroc != float("-inf"))
+        if use_auroc:
+            new_is_better = best_auroc > prev_auroc
+            metric = f"AUROC {prev_auroc:.4f} -> {best_auroc:.4f}"
+            kept = f"it validates better (AUROC {prev_auroc:.4f}) than this run ({best_auroc:.4f})"
+        else:
+            new_is_better = best_val < prev_val
+            metric = f"val loss {prev_val:.4f} -> {best_val:.4f}"
+            kept = f"it validates better ({prev_val:.4f}) than this run ({best_val:.4f})"
+        if not comparable:
+            _console.print(
+                f"[yellow]Existing checkpoint is not comparable to this run "
+                f"(it: seed={prev_seed}, split={prev_split}, rows={prev_rows}; "
+                f"this: seed={seed}, split={val_split}, rows={current_rows}). "
+                f"Replacing it.[/yellow]"
+            )
+        elif not new_is_better:
+            _console.print(
+                f"[yellow]Keeping existing checkpoint: {kept}. "
+                f"Nothing was overwritten - pass --force-save to override.[/yellow]"
+            )
+            return
+        else:
+            _console.print(
+                f"[green]New checkpoint improves on the previous one "
+                f"({metric}). Replacing it.[/green]"
+            )
+
     torch.save({
         "model_state": classifier.state_dict(),
         "label_list": label_list if mode == "singlelabel" else CANONICAL_LABELS,
         "num_classes": num_classes,
         "mode": mode,
         "wider_head": wider_head,
+        # Provenance: what this checkpoint scored and exactly how it was made,
+        # so a later run can decide whether it is genuinely an improvement.
+        "val_loss": float(best_val),
+        "val_auroc": float(best_auroc) if best_auroc == best_auroc and best_auroc != float("-inf") else None,
+        "split_seed": int(seed),
+        "val_split": float(val_split),
+        "epochs": int(epochs),
+        "lr": float(lr),
+        "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "train_rows": int(train_size),
+        "val_rows": int(val_size),
     }, CHECKPOINT_PATH)
     with open(LABELS_PATH, "w") as f:
         json.dump(CANONICAL_LABELS if mode == "multilabel" else label_list, f)
-    _console.print(f"[green]Saved checkpoint to {CHECKPOINT_PATH}[/green]")
+    _console.print(f"[green]Saved checkpoint to {CHECKPOINT_PATH} "
+                   f"(val loss {best_val:.4f}, AUROC {best_auroc:.4f})[/green]")
 
 
 def test(batch_size, mode):
@@ -673,8 +813,36 @@ def test(batch_size, mode):
     model.classifier.load_state_dict(checkpoint["model_state"])
     model.eval()
     dataset = FusionDataset(CSV_PATH, label_list, mode=mode)
-    test_size = max(int(0.2 * len(dataset)), 1)
-    _, test_subset = random_split(dataset, [len(dataset) - test_size, test_size])
+
+    # Evaluate on exactly the rows training held out.
+    #
+    # This previously took an unseeded random 20% of the WHOLE dataset. Since
+    # training used 85% of those same rows, most of every 'test' set had been
+    # trained on - so the reported scores measured memorisation, and changed on
+    # every run because the split was never seeded. Reproducing the checkpoint's
+    # own split makes the evaluation honest and repeatable.
+    split_seed = checkpoint.get("split_seed")
+    val_split = checkpoint.get("val_split")
+    expected_rows = (checkpoint.get("train_rows") or 0) + (checkpoint.get("val_rows") or 0)
+
+    if split_seed is None or val_split is None:
+        print("WARNING: this checkpoint predates split tracking, so the held-out rows")
+        print("         cannot be identified. Falling back to a seeded 20% slice, which")
+        print("         OVERLAPS training data - treat these numbers as optimistic.")
+        split_seed, val_split = 42, 0.2
+    elif expected_rows and expected_rows != len(dataset):
+        print(f"WARNING: the dataset has changed since training "
+              f"({expected_rows} rows then, {len(dataset)} now), so the original")
+        print("         held-out split cannot be reconstructed. Rows the model trained")
+        print("         on may appear below. Retrain before trusting these numbers.")
+
+    test_size = max(int(val_split * len(dataset)), 1)
+    _, test_subset = random_split(
+        dataset, [len(dataset) - test_size, test_size],
+        generator=torch.Generator().manual_seed(int(split_seed)),
+    )
+    print(f"Evaluating on {len(test_subset)} held-out rows "
+          f"(seed={split_seed}, split={val_split})")
     loader = DataLoader(test_subset, batch_size=batch_size, shuffle=False, collate_fn=collate)
 
     if mode == "multilabel":
@@ -682,10 +850,13 @@ def test(batch_size, mode):
         top1_hits = 0
         exact_matches = 0
         tp = fp = fn = 0
+        all_logits, all_targets = [], []
         with torch.no_grad():
             for images, symptoms, labels in loader:
                 logits = model(images, symptoms)
                 probs = torch.sigmoid(logits)
+                all_logits.append(logits.detach().cpu())
+                all_targets.append(labels.detach().cpu())
                 for i in range(len(labels)):
                     total += 1
                     pred = (probs[i] >= 0.5).int()
@@ -707,6 +878,15 @@ def test(batch_size, mode):
         print(f"Per-label precision:  {100 * precision:.1f}%")
         print(f"Per-label recall:     {100 * recall:.1f}%")
         print(f"Per-label F1:         {100 * f1:.1f}%")
+        # AUROC is the metric of record for imbalanced multi-label chest X-ray
+        # work. Top-1 and exact-match are dominated by the ~98% negative slots,
+        # so a model can look fine on them while ranking findings no better than
+        # chance.
+        auroc, scored = macro_auroc(torch.cat(all_logits), torch.cat(all_targets))
+        if auroc == auroc:  # not NaN
+            print(f"Macro-AUROC:          {auroc:.4f} over {scored} evaluable classes (0.5 = chance)")
+        else:
+            print("Macro-AUROC:          n/a (no class had both a positive and a negative)")
     else:
         correct = 0
         inconclusive = 0
@@ -772,6 +952,10 @@ if __name__ == "__main__":
     parser.add_argument("--grad_accum", type=int, default=2)
     parser.add_argument("--classify_mode", choices=["singlelabel", "multilabel"], default="multilabel")
     parser.add_argument("--wider_head", action="store_true", default=False)
+    parser.add_argument("--seed", type=int, default=42,
+                        help="Train/val split seed. Val losses are only comparable across runs that share it.")
+    parser.add_argument("--force-save", dest="force_save", action="store_true", default=False,
+                        help="Overwrite the live checkpoint even if it validates better than this run.")
     args = parser.parse_args()
 
     if args.mode == "prepare-data":
@@ -783,7 +967,8 @@ if __name__ == "__main__":
             add_data(args.image, args.symptoms, args.diagnosis, args.labels)
     elif args.mode == "train":
         train(args.epochs, args.batch_size, args.lr, args.val_split,
-              args.use_amp, args.grad_accum, args.classify_mode, args.wider_head)
+              args.use_amp, args.grad_accum, args.classify_mode, args.wider_head,
+              seed=args.seed, force_save=args.force_save)
     elif args.mode == "test":
         test(args.batch_size, args.classify_mode)
     elif args.mode == "info":
