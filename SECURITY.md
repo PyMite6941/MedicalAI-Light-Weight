@@ -11,7 +11,7 @@
 If you discover a security vulnerability, please report it responsibly:
 
 1. **Do not** open a public issue
-2. Email: **greshamd27@gmail.com** with subject "SECURITY: [repo-name]"
+2. Email: **pymite6941@gmail.com** with subject "SECURITY: [repo-name]"
 3. Include steps to reproduce, impact assessment, and any proof-of-concept
 4. Allow 90 days for remediation before public disclosure
 
