@@ -11,19 +11,27 @@ import tempfile
 
 from PIL import Image
 
+from allergies import screen_profile, format_report as format_allergy_report
 from bone_fracture import infer_bone_fracture, model_available as bone_model_available
 from drug_interactions import LEVEL_FROM_STR, check_medication_list, db_available
 from drug_interactions import DISCLAIMER as DRUG_DISCLAIMER
+from epidemiology import adjust_predictions, format_adjustment_report
+from formulary import recommend_for_condition, format_recommendation, write_example_formulary
 from knowledge import get_condition_info, DISCLAIMER
 from optimize import (
     clear_memory,
     get_available_models,
     get_device,
     infer_blip,
-    infer_fusion,
-    infer_fusion_onnx,
+    infer_fusion_detailed,
+    infer_fusion_onnx_detailed,
     set_cpu_threads,
 )
+from profiles import (
+    CONTINENTS, PROFILES_PATH, delete_profile, describe_profile, get_profile,
+    load_profiles, location_of, save_profile,
+)
+from provenance import data_status_report
 
 CHECKPOINT_PATH = "./checkpoints/fusion_model.pth"
 ONNX_FULL_DIR = "./checkpoints/onnx_full"
@@ -77,9 +85,9 @@ def analyze_vision(image):
         clear_memory()
 
 
-def analyze_symptom(image, symptoms, use_onnx):
+def analyze_symptom(image, symptoms, use_onnx, profile_id):
     if image is None:
-        return "Please upload an X-ray image.", "", ""
+        return "Please upload an X-ray image.", "", "", "", ""
     if not symptoms:
         symptoms = "No symptoms provided"
     with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as f:
@@ -87,11 +95,11 @@ def analyze_symptom(image, symptoms, use_onnx):
         Image.fromarray(image).save(path)
     try:
         if use_onnx:
-            diagnosis, confidence = infer_fusion_onnx(path, symptoms)
+            diagnosis, confidence, probs = infer_fusion_onnx_detailed(path, symptoms)
         else:
-            diagnosis, confidence = infer_fusion(path, symptoms)
+            diagnosis, confidence, probs = infer_fusion_detailed(path, symptoms)
         if diagnosis is None:
-            return confidence, "No result", ""
+            return confidence, "No result", "", "", ""
 
         info = get_condition_info(diagnosis)
         context_lines = [info["description"]]
@@ -100,9 +108,22 @@ def analyze_symptom(image, symptoms, use_onnx):
         context_lines.append(f"Urgency: {info['urgency']}. {info['follow_up']}")
         context_lines.append(DISCLAIMER)
 
-        return diagnosis, f"{confidence:.1%}", "\n".join(context_lines)
+        # Geography and the clinic's own formulary never change which label is
+        # shown as "the diagnosis" above - they're always a second, clearly
+        # separate panel, per epidemiology.py's own design: never silently
+        # rewrite a prediction. Both run whether or not a profile is picked
+        # (with no profile they still explain why nothing was adjusted),
+        # specifically so the capability is visible before anyone sets one up.
+        profile = get_profile(profile_id.strip()) if profile_id and profile_id.strip() else None
+        continent, country, _ = location_of(profile) if profile else ("", "", "")
+        geo_results = adjust_predictions(probs, profile=profile)
+        geo_report = format_adjustment_report(geo_results, continent, country)
+
+        formulary_report = format_recommendation(recommend_for_condition(diagnosis, profile))
+
+        return diagnosis, f"{confidence:.1%}", "\n".join(context_lines), geo_report, formulary_report
     except Exception as e:
-        return f"Error: {e}", "", ""
+        return f"Error: {e}", "", "", "", ""
     finally:
         os.unlink(path)
         clear_memory()
@@ -168,6 +189,68 @@ def analyze_bone(image):
         clear_memory()
 
 
+def _split_list_field(text):
+    return [part.strip() for line in (text or "").splitlines() for part in line.split(",") if part.strip()]
+
+
+def list_profiles_ui():
+    found = load_profiles()
+    if not found:
+        return f"No profiles stored yet in {PROFILES_PATH}. Create one below."
+    return "\n\n".join(describe_profile(p) for p in found)
+
+
+def create_profile_ui(name, age, sex, continent, country, region,
+                       allergies_text, medications_text, conditions_text, pregnant, smoker):
+    saved = save_profile({
+        "display_name": name or "Unnamed",
+        "age": age or "",
+        "sex": sex or "",
+        "continent": continent or "",
+        "country": country or "",
+        "region": region or "",
+        "allergies": "|".join(_split_list_field(allergies_text)),
+        "medications": "|".join(_split_list_field(medications_text)),
+        "conditions": "|".join(_split_list_field(conditions_text)),
+        "pregnant": bool(pregnant),
+        "smoker": bool(smoker),
+    })
+    msg = f"Saved profile {saved['profile_id']}:\n{describe_profile(saved)}"
+    return msg, list_profiles_ui()
+
+
+def delete_profile_ui(profile_id):
+    if not profile_id or not profile_id.strip():
+        return "Enter a profile ID to delete.", list_profiles_ui()
+    ok = delete_profile(profile_id.strip())
+    msg = "Deleted." if ok else f"No profile with id {profile_id.strip()!r}"
+    return msg, list_profiles_ui()
+
+
+def analyze_allergy_screen(profile_id, adhoc_allergies, drugs_text):
+    drugs = _split_list_field(drugs_text)
+    if not drugs:
+        return "Enter at least one proposed drug."
+
+    profile = get_profile(profile_id.strip()) if profile_id and profile_id.strip() else None
+    if not profile:
+        profile = {"allergies": _split_list_field(adhoc_allergies), "medications": []}
+
+    return format_allergy_report(screen_profile(profile, drugs))
+
+
+def recommend_formulary_ui(condition, profile_id):
+    if not condition or not condition.strip():
+        return "Enter a condition (e.g. Pneumonia)."
+    profile = get_profile(profile_id.strip()) if profile_id and profile_id.strip() else None
+    return format_recommendation(recommend_for_condition(condition.strip(), profile))
+
+
+def init_formulary_ui():
+    path = write_example_formulary()
+    return f"Wrote an example stock list to {path}. Edit it in a spreadsheet with your clinic's real inventory, or re-run this to reset it."
+
+
 def main():
     set_cpu_threads()
     _ensure_default_models()
@@ -218,6 +301,11 @@ def main():
                     lines=3,
                 )
             with gr.Row():
+                profile_id_in = gr.Textbox(
+                    label="Patient Profile ID (optional — see Patient Profiles tab)",
+                    placeholder="e.g. p1",
+                )
+            with gr.Row():
                 onnx_checkbox = gr.Checkbox(
                     label="Use ONNX (no PyTorch backend)",
                     value=has_onnx_full,
@@ -231,11 +319,21 @@ def main():
                     conf_out = gr.Textbox(label="Confidence")
             with gr.Row():
                 context_out = gr.Textbox(label="Clinical Context (general education, not a diagnosis)", lines=5)
+            with gr.Row():
+                geo_out = gr.Textbox(
+                    label="Geographic Context (shown with or without a profile — set one to activate it)",
+                    lines=8,
+                )
+            with gr.Row():
+                formulary_out = gr.Textbox(
+                    label="Formulary / Safety Screen for this diagnosis",
+                    lines=10,
+                )
 
             btn_diag.click(
                 fn=analyze_symptom,
-                inputs=[img_in2, symptoms_in, onnx_checkbox],
-                outputs=[diag_out, conf_out, context_out],
+                inputs=[img_in2, symptoms_in, onnx_checkbox, profile_id_in],
+                outputs=[diag_out, conf_out, context_out, geo_out, formulary_out],
             )
 
         with gr.Tab("Bone X-ray (experimental)"):
@@ -276,6 +374,110 @@ def main():
 
             btn_meds.click(fn=analyze_medications, inputs=meds_in, outputs=meds_out)
 
+        with gr.Tab("Patient Profiles"):
+            gr.Markdown(
+                f"Profiles are stored locally as plain CSV (`{PROFILES_PATH}`) — never uploaded "
+                "anywhere. Delete the file to delete all profile data. A profile's age, sex, "
+                "allergies, medications, conditions, and location are what the Symptom Check, "
+                "Allergy Screen, and Clinic Formulary tabs personalise against."
+            )
+            with gr.Row():
+                profiles_out = gr.Textbox(label="Stored Profiles", lines=10, value=list_profiles_ui())
+            with gr.Row():
+                btn_refresh_profiles = gr.Button("Refresh List")
+            btn_refresh_profiles.click(fn=list_profiles_ui, outputs=profiles_out)
+
+            gr.Markdown("### Create / Update a Profile")
+            with gr.Row():
+                name_in = gr.Textbox(label="Name")
+                age_in = gr.Textbox(label="Age")
+                sex_in = gr.Textbox(label="Sex")
+            with gr.Row():
+                continent_in = gr.Dropdown(label="Continent", choices=CONTINENTS, value=None)
+                country_in = gr.Textbox(label="Country")
+                region_in = gr.Textbox(label="Region / State (optional)")
+            with gr.Row():
+                allergies_in = gr.Textbox(label="Allergies (comma or newline separated)", lines=2)
+                medications_in = gr.Textbox(label="Current Medications (comma or newline separated)", lines=2)
+                conditions_in = gr.Textbox(label="Chronic Conditions (comma or newline separated)", lines=2)
+            with gr.Row():
+                pregnant_in = gr.Checkbox(label="Pregnant")
+                smoker_in = gr.Checkbox(label="Smoker")
+            with gr.Row():
+                btn_save_profile = gr.Button("Save Profile", variant="primary")
+            with gr.Row():
+                save_profile_out = gr.Textbox(label="Result", lines=6)
+
+            btn_save_profile.click(
+                fn=create_profile_ui,
+                inputs=[name_in, age_in, sex_in, continent_in, country_in, region_in,
+                        allergies_in, medications_in, conditions_in, pregnant_in, smoker_in],
+                outputs=[save_profile_out, profiles_out],
+            )
+
+            gr.Markdown("### Delete a Profile")
+            with gr.Row():
+                delete_id_in = gr.Textbox(label="Profile ID to delete", placeholder="e.g. p1")
+                btn_delete_profile = gr.Button("Delete")
+            with gr.Row():
+                delete_profile_out = gr.Textbox(label="Result")
+
+            btn_delete_profile.click(
+                fn=delete_profile_ui, inputs=delete_id_in, outputs=[delete_profile_out, profiles_out],
+            )
+
+        with gr.Tab("Allergy & Drug Safety Screen"):
+            gr.Markdown(
+                "Screen proposed drugs against a patient's allergies (direct and cross-reactive) "
+                "and their current medications (drug-drug interactions)."
+            )
+            with gr.Row():
+                allergy_profile_in = gr.Textbox(label="Patient Profile ID (optional)", placeholder="e.g. p1")
+                adhoc_allergies_in = gr.Textbox(
+                    label="Or: ad-hoc allergies if no profile (comma-separated)",
+                    placeholder="penicillin, sulfa",
+                )
+            with gr.Row():
+                proposed_drugs_in = gr.Textbox(
+                    label="Proposed Drugs",
+                    placeholder="e.g.\nAmoxicillin\nIbuprofen",
+                    lines=3,
+                )
+            with gr.Row():
+                btn_screen = gr.Button("Screen", variant="primary")
+            with gr.Row():
+                screen_out = gr.Textbox(label="Result (general education, not a diagnosis)", lines=12)
+
+            btn_screen.click(
+                fn=analyze_allergy_screen,
+                inputs=[allergy_profile_in, adhoc_allergies_in, proposed_drugs_in],
+                outputs=screen_out,
+            )
+
+        with gr.Tab("Clinic Formulary"):
+            gr.Markdown(
+                "Narrows the clinic's own in-stock medicines to what's plausible for a condition, "
+                "and flags anything that would be contraindicated for a selected patient. This is a "
+                "stock-availability and safety screen, **not a prescription** — no doses, routes, "
+                "or durations."
+            )
+            with gr.Row():
+                btn_init_formulary = gr.Button("Load Example Stock List (first-time setup)")
+                init_formulary_out = gr.Textbox(label="", lines=2)
+            btn_init_formulary.click(fn=init_formulary_ui, outputs=init_formulary_out)
+
+            with gr.Row():
+                condition_in = gr.Textbox(label="Condition", placeholder="e.g. Pneumonia")
+                formulary_profile_in = gr.Textbox(label="Patient Profile ID (optional)", placeholder="e.g. p1")
+            with gr.Row():
+                btn_formulary = gr.Button("Shortlist", variant="primary")
+            with gr.Row():
+                formulary_tab_out = gr.Textbox(label="Result (not a prescription)", lines=14)
+
+            btn_formulary.click(
+                fn=recommend_formulary_ui, inputs=[condition_in, formulary_profile_in], outputs=formulary_tab_out,
+            )
+
         with gr.Tab("System Info"):
             gr.Markdown(f"""
             **Device:** `{get_device().upper()}`
@@ -290,6 +492,8 @@ def main():
             2. **Update** — `python update.py --models` (downloads pre-trained model from Hugging Face)
             3. **Export to ONNX** — `python quantization.py --mode export-full`
             """)
+            gr.Markdown("### Data Freshness & Licensing")
+            gr.Textbox(label="", value=data_status_report(), lines=10, interactive=False)
 
     demo.launch(server_name="127.0.0.1", server_port=7860, share=False, theme=gr.themes.Soft())
 

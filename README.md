@@ -196,6 +196,18 @@ Everything volatile (drug interactions, allergy cross-reactivity, disease
 prevalence, what a clinic has in stock) is **runtime lookup data, never baked
 into weights**, so it can be corrected without retraining.
 
+This is wired into every surface, not just scripts: the web UI's **Patient
+Profiles**, **Allergy & Drug Safety Screen**, and **Clinic Formulary** tabs;
+the CLI's matching menu items; and the REST API (`/api/profiles`,
+`/api/allergy-screen`, `/api/formulary`). **Symptom Check** itself takes an
+optional profile ID and, when one is given, shows the diagnosis's geographic
+context and a formulary/safety screen for it alongside the usual result - the
+diagnosis shown never changes because of this, only what's displayed next to
+it (see "never silently rewrite a prediction" below).
+
+The modules are equally usable standalone, e.g. for scripting or a quick check
+without opening the UI:
+
 ```bash
 # Create a profile. Stored as plain CSV in data/profiles.csv so a clinic can
 # read and edit it in a spreadsheet. Never uploaded anywhere; gitignored.
@@ -243,7 +255,8 @@ Every downloaded dataset records where it came from, when, and its sha256.
 Sources are restricted to a hard-coded allowlist (DDInter, NLM RxNorm/DailyMed,
 WHO, EMBL-EBI, Disease Ontology); anything else is refused *before* a request is
 made. Each dataset has a staleness window, and the app always states how old its
-data is rather than presenting it as current.
+data is rather than presenting it as current. The web UI's System Info tab and
+the CLI's System Status screen both show this freshness/licensing report.
 
 ```bash
 python provenance.py        # freshness + licence report for every dataset
@@ -291,6 +304,23 @@ go run ./cmd/gui     # desktop GUI
 See [`client-go/README.md`](client-go/README.md) for build instructions (the GUI needs standard
 Linux graphics dev packages to compile; the TUI is pure Go and builds anywhere).
 
+## Testing & CI
+
+```bash
+pip install pytest
+python -m pytest tests/ -v
+```
+
+`tests/` covers the safety-critical, patient-facing logic — `csv_safety`, `profiles`,
+`allergies`, `drug_interactions`, `epidemiology`, `formulary`, `provenance`, `knowledge` —
+with no ML dependencies: every one of those modules is deliberately pure-stdlib, so the suite
+runs in well under a second and needs no GPU, no torch, no network. Each test runs from an
+isolated temp directory (see `tests/conftest.py`) so it never touches your real `data/`.
+
+`.github/workflows/ci.yml` runs this suite plus a `py_compile` pass over every Python file
+(catching syntax errors in the torch-dependent modules without installing the full ML stack)
+and `go vet` / `go build` / `go test` for `client-go/`, on every push and pull request.
+
 ## Default Models
 
 `python setup_default.py` generates `models/default/fusion_classifier.onnx` — a 1.3 MB ONNX model with 15 standard NIH chest X-ray classes and random weights. This lets the app run immediately after install:
@@ -335,6 +365,12 @@ Config is saved in `update_config.json`.
 | `quantization.py` | CLI wrapper for optimization commands + REST API server |
 | `knowledge.py` | Per-condition descriptions, symptoms, urgency, and follow-up guidance |
 | `drug_interactions.py` | Offline drug-drug interaction checker (built-in set + downloadable DDInter DB) |
+| `profiles.py` | Local patient profiles (CSV) - age, sex, allergies, medications, location |
+| `allergies.py` | Allergy screening (direct + cross-reactive) and combined allergy/interaction reports |
+| `epidemiology.py` | Damped regional prevalence adjustment for predictions |
+| `formulary.py` | Clinic stock screening against a condition + patient (not a prescriber) |
+| `provenance.py` | Source allowlist, licence tracking, and staleness reporting for downloaded data |
+| `csv_safety.py` | CSV-injection defence for every user-supplied value written to disk |
 | `bone_xray_training.py` / `bone_fracture.py` | Experimental bone X-ray fracture model (train / infer) |
 | `expand_dataset.py` | Downloads large public datasets + ~200 rare/obscure diagnosis entries |
 | `batch_predict.py` | Non-interactive batch prediction → CSV |
@@ -342,6 +378,8 @@ Config is saved in `update_config.json`.
 | `download_model.py` | Download pre-trained checkpoints (future) |
 | `build_exe.py` | Build standalone .exe with PyInstaller |
 | `client-go/` | Go TUI + GUI clients for the REST API (see `client-go/README.md`) |
+| `tests/` | pytest suite for the torch-free safety-critical modules |
+| `.github/workflows/ci.yml` | CI: pytest, Python syntax check, Go build/vet/test |
 | `launch.ps1` | One-click Windows launcher |
 | `launch.sh` | One-click Linux/Mac launcher |
 | `config.json` | Settings file (edit instead of Python code) |
