@@ -23,6 +23,14 @@ would otherwise corrupt the stored value, reads strip the guard back off, so a
 value round-trips unchanged through the application while remaining inert in a
 spreadsheet.
 
+A value that itself starts with the guard character - a user who genuinely
+types "'hello" - is guarded too (the guard is doubled up), so that decoding
+can unconditionally strip exactly one leading guard character rather than
+guessing whether a leading quote was ours or theirs. Without that, a value
+like "'=foo" (a literal quote immediately followed by a formula character)
+would come back from storage as "=foo", silently dropping a character the
+user actually typed.
+
 This is applied at the CSV boundary rather than at input time deliberately: the
 data is not dangerous in Python, only in a spreadsheet, and mangling it on entry
 would mean a drug legitimately named with a leading character could never be
@@ -40,12 +48,13 @@ GUARD = "'"
 def sanitize_cell(value):
     """Make one value inert in a spreadsheet, preserving it as text.
 
-    Returns the value unchanged unless it would be read as a formula.
+    Returns the value unchanged unless it would be read as a formula, or
+    already starts with the guard character itself (see module docstring).
     """
     if value is None:
         return ""
     text = value if isinstance(value, str) else str(value)
-    if text.startswith(DANGEROUS_PREFIXES):
+    if text.startswith(DANGEROUS_PREFIXES) or text.startswith(GUARD):
         return GUARD + text
     return text
 
@@ -53,13 +62,14 @@ def sanitize_cell(value):
 def desanitize_cell(value):
     """Reverse sanitize_cell, so stored values round-trip exactly.
 
-    Only strips a leading quote when it actually guards a formula character - a
-    value the user genuinely typed as "'hello" keeps its apostrophe.
+    sanitize_cell guarantees it added a guard character whenever one needs
+    removing, so this can always strip exactly one leading guard rather than
+    inspecting what follows it - that inspection was the source of the
+    "'=foo" round-trip bug this replaced.
     """
     if not isinstance(value, str) or not value.startswith(GUARD):
         return value
-    rest = value[1:]
-    return rest if rest.startswith(DANGEROUS_PREFIXES) else value
+    return value[1:]
 
 
 def sanitize_row(row):

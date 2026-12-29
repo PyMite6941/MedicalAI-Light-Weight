@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  python-syntax:
+    name: Python syntax check (all files)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # Deliberately does NOT install torch/transformers/etc: this only
+      # needs every .py file to parse, not to run. Full ML-stack imports
+      # are exercised by the pytest job below indirectly (the modules it
+      # tests import lazily) and by anyone actually running the app -
+      # installing the whole multi-GB stack here would make every push
+      # slow for a check that doesn't need it.
+      - name: Compile-check every Python file
+        run: |
+          python -c "
+          import py_compile, pathlib, sys
+          failed = False
+          for path in pathlib.Path('.').rglob('*.py'):
+              if any(part in ('.git', '.venv', 'client-go') for part in path.parts):
+                  continue
+              try:
+                  py_compile.compile(str(path), doraise=True)
+              except py_compile.PyCompileError as e:
+                  print(e, file=sys.stderr)
+                  failed = True
+          sys.exit(1 if failed else 0)
+          "
+
+  python-tests:
+    name: Python tests (torch-free modules)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: pip install pytest
+      - name: Run pytest
+        run: python -m pytest tests/ -v
+
+  go-client:
+    name: Go client (TUI + GUI)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client-go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Install Fyne (GUI) build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev libwayland-dev libx11-dev \
+            libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev \
+            libxxf86vm-dev libxkbcommon-dev pkg-config
+      - name: go vet
+        run: go vet ./...
+      - name: go build
+        run: go build ./...
+      - name: go test
+        run: go test ./...

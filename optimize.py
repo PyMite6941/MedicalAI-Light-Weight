@@ -437,11 +437,16 @@ def load_fusion_checkpoint(path=CHECKPOINT_PATH):
 
 
 def _decode_logits(logits, label_list, mode):
-    """Turn raw logits into (label, confidence).
+    """Turn raw logits into (label, confidence, {label: probability}).
 
     Multilabel heads are trained with BCEWithLogitsLoss, so each class is an
     independent sigmoid — a softmax over them would report a normalized share
     of the total rather than the probability the finding is present.
+
+    The third element carries every class's probability, not just the
+    argmax — callers that only want the top-1 guess (the common case) can
+    ignore it, but geographic prior adjustment (epidemiology.py) needs the
+    full distribution to re-rank findings the model under-weighted.
     """
     import numpy as np
 
@@ -455,7 +460,8 @@ def _decode_logits(logits, label_list, mode):
         probs = shifted / shifted.sum()
 
     idx = int(np.argmax(probs))
-    return label_list[idx], float(probs[idx])
+    probs_dict = {label_list[i]: float(probs[i]) for i in range(len(label_list))}
+    return label_list[idx], float(probs[idx]), probs_dict
 
 
 def _infer_fusion_default(image_path, symptoms):
@@ -487,6 +493,19 @@ def _infer_fusion_default(image_path, symptoms):
 
 
 def infer_fusion(image_path, symptoms):
+    label, confidence, _ = infer_fusion_detailed(image_path, symptoms)
+    return label, confidence
+
+
+def infer_fusion_detailed(image_path, symptoms):
+    """Like infer_fusion, but also returns the full {label: probability}
+    dict across every class in the model's label space.
+
+    Needed by callers that want more than the single top-1 guess — e.g.
+    epidemiology.adjust_predictions(), which re-weighs every class by
+    regional prevalence and would otherwise never see a finding the model
+    ranked below first place.
+    """
     global _loaded_fusion
 
     # Priority 1: Trained PyTorch model
@@ -758,7 +777,13 @@ def _get_onnx_preprocessors():
     return _onnx_preprocessors_cache
 
 def infer_fusion_onnx(image_path, symptoms, model_dir=None):
-    """Run inference using the best available ONNX model, INT8-quantized first.
+    label, confidence, _ = infer_fusion_onnx_detailed(image_path, symptoms, model_dir)
+    return label, confidence
+
+
+def infer_fusion_onnx_detailed(image_path, symptoms, model_dir=None):
+    """Like infer_fusion_onnx, but also returns the full {label: probability}
+    dict (see infer_fusion_detailed). Returns (None, message, None) on failure.
 
     Searches in this order:
       1. Full pipeline (image+text -> logits), no PyTorch needed:
@@ -779,7 +804,7 @@ def infer_fusion_onnx(image_path, symptoms, model_dir=None):
                         f"now on disk, so it would return superseded predictions. Re-export with "
                         f"'python quantization.py --mode export-full', or disable ONNX to use "
                         f"PyTorch directly."
-                    )
+                    ), None
                 return _infer_fusion_full_onnx(onnx_path, labels_path, image_path, symptoms)
 
     classifier_dirs = [d for d in (model_dir, FUSION_ONNX_DIR, DEFAULT_MODEL_DIR) if d]
@@ -794,10 +819,10 @@ def infer_fusion_onnx(image_path, symptoms, model_dir=None):
                         f"now on disk, so it would return superseded predictions. Re-export with "
                         f"'python quantization.py --mode export', or disable ONNX to use "
                         f"PyTorch directly."
-                    )
+                    ), None
                 return _infer_fusion_classifier_onnx(onnx_path, labels_path, image_path, symptoms)
 
-    return None, "No ONNX model found. Run 'python setup_default.py' or 'python quantization.py --mode export-full'."
+    return None, "No ONNX model found. Run 'python setup_default.py' or 'python quantization.py --mode export-full'.", None
 
 # ── Quantization ──────────────────────────────────────────────
 
