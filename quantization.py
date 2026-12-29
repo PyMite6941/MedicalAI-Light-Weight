@@ -15,8 +15,8 @@ from optimize import (
     get_device,
     get_memory_usage,
     infer_blip,
-    infer_fusion,
-    infer_fusion_onnx,
+    infer_fusion_detailed,
+    infer_fusion_onnx_detailed,
     set_cpu_threads,
 )
 
@@ -112,6 +112,8 @@ def _get_app():
         description: str
         urgency: str
         follow_up: str
+        geographic_context: Optional[str] = None
+        formulary_screen: Optional[str] = None
 
     class InteractionRequest(BaseModel):
         medications: list[str]
@@ -121,6 +123,62 @@ def _get_app():
         unrecognized: list
         full_database_used: bool
         disclaimer: str
+
+    class ProfileIn(BaseModel):
+        profile_id: Optional[str] = None
+        display_name: str = ""
+        age: str = ""
+        sex: str = ""
+        continent: str = ""
+        country: str = ""
+        region: str = ""
+        allergies: str = ""     # comma- or pipe-delimited; see profiles.py
+        medications: str = ""
+        conditions: str = ""
+        pregnant: bool = False
+        smoker: bool = False
+
+    class ProfileOut(BaseModel):
+        profile_id: str
+        display_name: str = ""
+        age: str = ""
+        sex: str = ""
+        continent: str = ""
+        country: str = ""
+        region: str = ""
+        allergies: list[str] = []
+        medications: list[str] = []
+        conditions: list[str] = []
+        pregnant: bool = False
+        smoker: bool = False
+        notes: str = ""
+        created_at: str = ""
+        updated_at: str = ""
+
+    class AllergyScreenRequest(BaseModel):
+        profile_id: Optional[str] = None
+        adhoc_allergies: list[str] = []
+        drugs: list[str]
+
+    class AllergyScreenResponse(BaseModel):
+        allergy_findings: list
+        interactions: list
+        unrecognized: list
+        checked_against: dict
+        disclaimers: list[str]
+        data_freshness: list[str]
+
+    class FormularyRequest(BaseModel):
+        condition: str
+        profile_id: Optional[str] = None
+
+    class FormularyResponse(BaseModel):
+        condition: str
+        available: list
+        blocked: list
+        missing: list
+        no_drug_indication: bool
+        message: str
 
     @a.get("/health", response_model=HealthResponse)
     @a.get("/api/health", response_model=HealthResponse)
@@ -162,6 +220,7 @@ def _get_app():
         file: UploadFile = File(...),
         symptoms: str = Form("No symptoms provided"),
         use_onnx: Optional[bool] = None,
+        profile_id: Optional[str] = Form(None),
     ):
         ext = Path(file.filename).suffix if file.filename else ".jpg"
         with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as f:
@@ -176,12 +235,12 @@ def _get_app():
 
             t0 = time.perf_counter()
             if use_onnx:
-                diagnosis, confidence = await loop.run_in_executor(
-                    _executor, infer_fusion_onnx, path, symptoms
+                diagnosis, confidence, probs = await loop.run_in_executor(
+                    _executor, infer_fusion_onnx_detailed, path, symptoms
                 )
             else:
-                diagnosis, confidence = await loop.run_in_executor(
-                    _executor, infer_fusion, path, symptoms
+                diagnosis, confidence, probs = await loop.run_in_executor(
+                    _executor, infer_fusion_detailed, path, symptoms
                 )
             elapsed = (time.perf_counter() - t0) * 1000
 
@@ -189,6 +248,33 @@ def _get_app():
                 raise HTTPException(status_code=500, detail=confidence)
 
             info = get_condition_info(diagnosis)
+
+            # Geography and the clinic's own formulary never change which
+            # label is returned as "diagnosis" above - always a separate,
+            # clearly-labeled field, per epidemiology.py's own design: never
+            # silently rewrite a prediction. Only computed when a profile_id
+            # is actually given, unlike the CLI/web UI (which show them
+            # unconditionally to make the feature discoverable) - an API
+            # client already knows the feature exists and gets a leaner
+            # response without it.
+            geographic_context = None
+            formulary_screen = None
+            if profile_id:
+                from epidemiology import adjust_predictions, format_adjustment_report
+                from formulary import recommend_for_condition, format_recommendation
+                from profiles import get_profile, location_of
+
+                profile = get_profile(profile_id)
+                continent, country, _ = location_of(profile) if profile else ("", "", "")
+                geo_results = await loop.run_in_executor(
+                    _executor, adjust_predictions, probs, profile
+                )
+                geographic_context = format_adjustment_report(geo_results, continent, country)
+                formulary_result = await loop.run_in_executor(
+                    _executor, recommend_for_condition, diagnosis, profile
+                )
+                formulary_screen = format_recommendation(formulary_result)
+
             return SymptomResponse(
                 diagnosis=diagnosis,
                 confidence=round(confidence, 4),
@@ -196,6 +282,8 @@ def _get_app():
                 description=info["description"],
                 urgency=info["urgency"],
                 follow_up=info["follow_up"],
+                geographic_context=geographic_context,
+                formulary_screen=formulary_screen,
             )
         except HTTPException:
             raise
@@ -208,6 +296,63 @@ def _get_app():
     @a.get("/api/models")
     async def list_models():
         return get_available_models()
+
+    @a.get("/api/profiles", response_model=list[ProfileOut])
+    async def list_profiles_api():
+        from profiles import load_profiles
+        return [ProfileOut(**p) for p in load_profiles()]
+
+    @a.get("/api/profiles/{profile_id}", response_model=ProfileOut)
+    async def get_profile_api(profile_id: str):
+        from profiles import get_profile
+        profile = get_profile(profile_id)
+        if not profile:
+            raise HTTPException(status_code=404, detail=f"No profile with id {profile_id!r}")
+        return ProfileOut(**profile)
+
+    @a.post("/api/profiles", response_model=ProfileOut)
+    async def save_profile_api(req: ProfileIn):
+        from profiles import save_profile
+        saved = save_profile(req.model_dump())
+        return ProfileOut(**saved)
+
+    @a.delete("/api/profiles/{profile_id}")
+    async def delete_profile_api(profile_id: str):
+        from profiles import delete_profile
+        if not delete_profile(profile_id):
+            raise HTTPException(status_code=404, detail=f"No profile with id {profile_id!r}")
+        return {"deleted": True}
+
+    @a.post("/api/allergy-screen", response_model=AllergyScreenResponse)
+    async def allergy_screen_api(req: AllergyScreenRequest):
+        from allergies import screen_profile
+        from profiles import get_profile
+
+        if not req.drugs:
+            raise HTTPException(status_code=400, detail="Provide at least one proposed drug.")
+
+        profile = get_profile(req.profile_id) if req.profile_id else None
+        if not profile:
+            profile = {"allergies": req.adhoc_allergies, "medications": []}
+
+        loop = asyncio.get_event_loop()
+        report = await loop.run_in_executor(_executor, screen_profile, profile, req.drugs)
+        return AllergyScreenResponse(**report)
+
+    @a.post("/api/formulary", response_model=FormularyResponse)
+    async def formulary_api(req: FormularyRequest):
+        from formulary import recommend_for_condition
+        from profiles import get_profile
+
+        if not req.condition.strip():
+            raise HTTPException(status_code=400, detail="Provide a condition.")
+
+        profile = get_profile(req.profile_id) if req.profile_id else None
+        loop = asyncio.get_event_loop()
+        result = await loop.run_in_executor(
+            _executor, recommend_for_condition, req.condition.strip(), profile
+        )
+        return FormularyResponse(**result)
 
     @a.post("/api/check-interactions", response_model=InteractionCheckResponse)
     async def check_interactions(req: InteractionRequest):
