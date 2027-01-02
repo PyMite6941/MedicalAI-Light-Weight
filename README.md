@@ -211,7 +211,7 @@ without opening the UI:
 ```bash
 # Create a profile. Stored as plain CSV in data/profiles.csv so a clinic can
 # read and edit it in a spreadsheet. Never uploaded anywhere; gitignored.
-python profiles.py --add --name "A. Patient" --age 54 --sex F     --continent Asia --country Thailand     --allergies "penicillin, sulfa" --medications "warfarin|lisinopril"
+python profiles.py --add --name "A. Patient" --age 54 --sex F     --continent Europe --country Portugal     --allergies "penicillin, sulfa" --medications "warfarin|lisinopril"
 
 # Screen proposed drugs against that profile's allergies AND current meds.
 python allergies.py --profile p1 --drugs amoxicillin ibuprofen
